@@ -746,6 +746,12 @@ def build_writes_for_target(
             matches = find_pattern(code, pattern, mask)
             expected_count = int(op.get("matches", 1))
             if len(matches) != expected_count:
+                if kind == "detour" and op.get("already_pattern"):
+                    already_pattern, already_mask = parse_pattern(op["already_pattern"])
+                    already_hits = find_pattern(code, already_pattern, already_mask)
+                    if len(already_hits) == 1:
+                        print(f"[already] operation {op_id}: detour is already installed")
+                        continue
                 raise RuntimeError(f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}")
         if kind == "detour":
             offset = matches[0]
@@ -834,7 +840,8 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
         writes = build_writes_for_target(pid, tid, syscall_address, target_address, target_size,
                                          operations, parameters, allocations)
         if not writes:
-            raise RuntimeError("patch group produced no writes")
+            print(f"[already] PID {pid}: all operations for this target are already applied")
+            return
         # Prevent two patch operations from silently overwriting one another.
         for i, current in enumerate(writes):
             for other in writes[:i]:
@@ -888,13 +895,16 @@ def helper_main(args: list[str]) -> int:
     return 0
 
 
-def run_privileged_patch(pid: int, address: int, size: int, patch: LoadedPatch, target_id: str) -> int:
-    if shutil.which("sudo") is None:
-        fail("sudo is required for ptrace permissions")
+def run_privileged_patch(
+    pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
+    extra_parameters: dict[str, Any] | None = None,
+) -> int:
     import json
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
+    all_parameters = dict(patch.parameters)
+    all_parameters.update(extra_parameters or {})
     pairs = []
-    for key, value in patch.parameters.items():
+    for key, value in all_parameters.items():
         if isinstance(value, bool):
             rendered = "true" if value else "false"
         elif isinstance(value, (int, float)):
@@ -903,8 +913,9 @@ def run_privileged_patch(pid: int, address: int, size: int, patch: LoadedPatch, 
             rendered = json.dumps(str(value))
         pairs.append(f"{key} = {rendered}")
     params_toml = "\n".join(pairs)
-    command = ["sudo", sys.executable, str(Path(__file__).resolve()), "--_worker",
-               str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id, params_toml]
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
+                        str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id, params_toml]
     return subprocess.run(command, text=True).returncode
 
 
