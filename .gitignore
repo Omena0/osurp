@@ -1,0 +1,5 @@
+prejit/bin/
+prejit/obj/
+prejit/out/
+__pycache__/
+*.pyc
