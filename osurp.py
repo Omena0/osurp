@@ -1003,6 +1003,7 @@ def main() -> int:
             "DOTNET_PerfMapEnabled": "3",
             "DOTNET_TieredCompilation": "0",
             "DOTNET_ReadyToRun": "0",
+            "OSURP_STARTUP_GATE": "1",
         })
         hook_paths = [p for p in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if p]
         if str(startup_hook) not in hook_paths:
@@ -1090,6 +1091,19 @@ def main() -> int:
         for (patch_id, target_id), (patch, target) in pending.items():
             print(f"  {patch_id}/{target_id}")
         failed = True
+
+    # Let the startup hook continue only after all discovered patch targets
+    # have been handled. This prevents early skin-component creation from
+    # racing the runtime patch installation.
+    hook_pids = sorted({entry[0] for entry in resolved_entries.values()})
+    for pid in hook_pids:
+        ready_path = Path(f"/tmp/osurp-prejit-{pid}.ready")
+        if ready_path.is_file():
+            release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
+            status = "complete" if not failed and not pending else "partial"
+            release_path.write_text(status + "\\n", encoding="utf-8")
+            print(f"[pre-jit] released startup gate for PID {pid} ({status})")
+
     if done:
         print(f"[done] Completed {len(done)} target(s), including discovery-only dependencies.")
     return 1 if failed else 0
