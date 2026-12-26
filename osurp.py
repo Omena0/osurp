@@ -273,6 +273,103 @@ def find_appimage(game_dir: Path, explicit: Path | None = None) -> Path:
     return path
 
 
+def ensure_startup_hook() -> Path:
+    """Build the CLR startup hook which pre-JITs patch targets before gameplay."""
+    project = BASE_DIR / "prejit" / "OSURP.PreJit.csproj"
+    output = BASE_DIR / "prejit" / "out"
+    assembly = output / "OSURP.PreJit.dll"
+    sources = [project, *project.parent.glob("*.cs")]
+    newest_source = max((p.stat().st_mtime_ns for p in sources if p.exists()), default=0)
+    if assembly.is_file() and assembly.stat().st_mtime_ns >= newest_source:
+        return assembly.resolve()
+
+    dotnet = shutil.which("dotnet")
+    if dotnet is None:
+        fail("OSURP's pre-JIT hook needs the .NET SDK. Install the SDK matching osu!'s bundled runtime, then rerun OSURP.")
+    print("[build] Compiling OSURP pre-JIT startup hook...")
+    result = subprocess.run(
+        [dotnet, "build", str(project), "--configuration", "Release", "--output", str(output), "--nologo"],
+        text=True, capture_output=True,
+    )
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.returncode != 0:
+        if result.stderr:
+            print(result.stderr.rstrip(), file=sys.stderr)
+        fail(f"failed to build startup hook (dotnet exit {result.returncode})")
+    if not assembly.is_file():
+        fail(f"startup hook build succeeded but did not produce {assembly}")
+    return assembly.resolve()
+
+
+def read_process_environment(pid: int) -> dict[str, str]:
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    result: dict[str, str] = {}
+    for item in raw.split(bytes([0])):
+        if b"=" not in item:
+            continue
+        key, value = item.split(b"=", 1)
+        result[key.decode(errors="replace")] = value.decode(errors="replace")
+    return result
+
+
+def find_running_osu_instances() -> list[int]:
+    """Find live AppImage-hosted osu! CoreCLR processes, not the AppImage launcher stub."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            maps = Path(f"/proc/{pid}/maps").read_text(errors="replace")
+        except OSError:
+            continue
+        if "/.mount_osu." in maps and "libcoreclr.so" in maps and "/usr/bin/osu!" in maps:
+            found.append(pid)
+    return sorted(set(found))
+
+
+def process_has_osurp_environment(pid: int, startup_hook: Path) -> tuple[bool, str]:
+    env = read_process_environment(pid)
+    required = {
+        "DOTNET_PerfMapEnabled": "3",
+        "DOTNET_TieredCompilation": "0",
+        "DOTNET_ReadyToRun": "0",
+    }
+    for key, expected in required.items():
+        if env.get(key) != expected:
+            return False, f"{key} is not set to {expected}"
+    hook_paths = env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep)
+    if str(startup_hook.resolve()) not in hook_paths:
+        return False, "OSURP pre-JIT startup hook is not loaded"
+    perf_map = Path(f"/tmp/perf-{pid}.map")
+    if not perf_map.is_file():
+        return False, f"{perf_map} does not exist (JIT perf maps are not enabled for this process)"
+    return True, "instrumented"
+
+
+def authenticate_sudo() -> None:
+    """Request credentials before launch/attach, then use sudo -n for every patch."""
+    if os.geteuid() == 0:
+        return
+    if shutil.which("sudo") is None:
+        fail("sudo is required for ptrace and remote memory patching")
+    print("[sudo] Authenticate now; OSURP will keep the sudo ticket alive while patching.")
+    result = subprocess.run(["sudo", "-v"])
+    if result.returncode != 0:
+        fail("sudo authentication failed")
+
+
+def refresh_sudo_ticket() -> None:
+    if os.geteuid() != 0:
+        result = subprocess.run(["sudo", "-n", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode != 0:
+            fail("sudo authentication expired; close osu! and restart OSURP")
+
+
 def process_is_related(pid: int, launcher_pid: int) -> bool:
     """Accept the launcher itself or a descendant process."""
     current = pid
