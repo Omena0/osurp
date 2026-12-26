@@ -255,6 +255,12 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             params = resolve_parameters(document, merged_overrides)
             loaded.append(LoadedPatch(path, document, params))
             print(f"[load] {meta['id']} v{meta.get('version', '0')}: {path.name} ({len(targets)} targets, {len(operations)} operations)")
+            if params:
+                rendered = ", ".join(
+                    f"{name}={value:.3f}" if isinstance(value, float) else f"{name}={value}"
+                    for name, value in params.items()
+                )
+                print(f"[parameters] {meta['id']}: {rendered}")
         except Exception as exc:
             print(f"[invalid] {path.name}: {exc}", file=sys.stderr)
     return loaded
@@ -1102,7 +1108,14 @@ def main() -> int:
             release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
             status = "complete" if not failed and not pending else "partial"
             release_path.write_text(status + "\\n", encoding="utf-8")
-            print(f"[pre-jit] released startup gate for PID {pid} ({status})")
+            print(f"[pre-jit] startup gate confirmed and released for PID {pid} ({status})")
+        else:
+            print(
+                f"[warning] startup gate was not engaged for PID {pid}; "
+                "first skin components may have been created before the patch. "
+                f"Expected marker: {ready_path}",
+                file=sys.stderr,
+            )
 
     if done:
         print(f"[done] Completed {len(done)} target(s), including discovery-only dependencies.")
