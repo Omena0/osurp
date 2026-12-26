@@ -26,10 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_GAME_DIR = Path.home() / "osu"
-DEFAULT_PATCH_DIR = Path(__file__).resolve().parent / "patches"
-POLL_INTERVAL = 0.15
+DEFAULT_PATCH_DIR = BASE_DIR / "patches"
+DEFAULT_CONFIG = BASE_DIR / "osurp.toml"
+POLL_INTERVAL = 0.02
 WAIT_TIMEOUT = 30 * 60
 
 # Linux x86_64 ptrace and syscall definitions.
@@ -189,7 +191,19 @@ class LoadedPatch:
         return self.document["patch"]["id"]
 
 
-def load_patches(directory: Path, overrides: dict[str, str]) -> list[LoadedPatch]:
+def load_config(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        fail(f"cannot read config {path}: {exc}")
+    if not isinstance(config, dict):
+        fail(f"config root must be a TOML table: {path}")
+    return config
+
+
+def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, Any]) -> list[LoadedPatch]:
     directory.mkdir(parents=True, exist_ok=True)
     loaded: list[LoadedPatch] = []
     seen: set[str] = set()
@@ -202,8 +216,11 @@ def load_patches(directory: Path, overrides: dict[str, str]) -> list[LoadedPatch
             if meta["id"] in seen:
                 raise ValueError(f"duplicate patch id {meta['id']!r}")
             seen.add(meta["id"])
-            if not meta.get("enabled", True):
-                print(f"[skip] {meta['id']}: disabled")
+            patch_config = config.get("patches", {}).get(meta["id"], {})
+            if not isinstance(patch_config, dict):
+                raise ValueError(f"config section [patches.{meta['id']}] must be a table")
+            if not patch_config.get("enabled", meta.get("enabled", True)):
+                print(f"[skip] {meta['id']}: disabled in config or patch metadata")
                 continue
             if int(meta.get("format", 1)) != 1:
                 raise ValueError(f"unsupported patch format version {meta.get('format')!r}")
@@ -214,15 +231,28 @@ def load_patches(directory: Path, overrides: dict[str, str]) -> list[LoadedPatch
             target_ids = {target.get("id") for target in targets}
             if None in target_ids or len(target_ids) != len(targets):
                 raise ValueError("target IDs must be present and unique")
+            operation_targets = {operation.get("target") for operation in operations}
             for target in targets:
                 if target.get("source", "perf-map") != "perf-map":
                     raise ValueError(f"target {target['id']!r}: this build supports source='perf-map' only")
                 if not any(target.get(key) for key in ("method", "method_contains", "method_regex")):
                     raise ValueError(f"target {target['id']!r} needs method, method_contains, or method_regex")
+                missing_dependencies = set(target.get("requires", [])) - target_ids
+                if missing_dependencies:
+                    raise ValueError(f"target {target['id']!r} has unknown dependencies: {sorted(missing_dependencies)}")
+                if target.get("discovery_only") and target["id"] in operation_targets:
+                    raise ValueError(f"discovery-only target {target['id']!r} must not have operations")
+                if not target.get("discovery_only") and target["id"] not in operation_targets:
+                    raise ValueError(f"target {target['id']!r} has no operations; mark it discovery_only if it is a dependency")
             for operation in operations:
                 if operation.get("target") not in target_ids:
                     raise ValueError(f"operation {operation.get('id')!r} references unknown target {operation.get('target')!r}")
-            params = resolve_parameters(document, overrides)
+            unknown_config = set(patch_config) - {"enabled"} - set(document.get("parameters", {}))
+            if unknown_config:
+                raise ValueError(f"unknown config parameter(s): {', '.join(sorted(unknown_config))}")
+            merged_overrides = {f"{meta['id']}.{key}": str(value) for key, value in patch_config.items() if key != "enabled"}
+            merged_overrides.update(overrides)
+            params = resolve_parameters(document, merged_overrides)
             loaded.append(LoadedPatch(path, document, params))
             print(f"[load] {meta['id']} v{meta.get('version', '0')}: {path.name} ({len(targets)} targets, {len(operations)} operations)")
         except Exception as exc:
