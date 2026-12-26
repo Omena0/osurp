@@ -1,66 +1,101 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.0.0"
+version = "1.1.0"
 format = 1
 enabled = true
-author = "local"
-description = "Set Argon hit-circle fill and slider-body opacity independently."
+author = "Omena0"
+description = "Independently tune Argon hit circles, slider heads, and slider bodies."
 
 [parameters.circle_alpha]
 type = "float"
 default = 0.50
 min = 0.0
 max = 1.0
-description = "Opacity multiplier for Argon's four idle hit-circle fill layers."
+description = "Opacity of normal Argon hit-circle fill layers."
 
-[parameters.slider_alpha]
+[parameters.slider_head_alpha]
+type = "float"
+default = 0.50
+min = 0.0
+max = 1.0
+description = "Opacity of Argon slider-head fill layers."
+
+[parameters.slider_body_alpha]
 type = "float"
 default = 0.50
 min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
+# The Alpha getter is discovered separately and supplied to the circle callback
+# trampoline. outerFill.Alpha is 1 for normal hit circles and 0 for slider heads.
+
+[[targets]]
+id = "drawable-alpha-getter"
+source = "perf-map"
+method_contains = ["osu.Framework.Graphics.Drawable", "get_Alpha"]
+min_size = 1
+discovery_only = true
+
 [[targets]]
 id = "circle-colour-callback"
 source = "perf-map"
 method_contains = ["ArgonMainCirclePiece", "b__23_1"]
 min_size = 0x100
+requires = ["drawable-alpha-getter"]
 
 [[targets]]
-id = "slider-transformer"
+id = "slider-body-transformer"
 source = "perf-map"
 method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "circle-alpha-detour"
+id = "circle-and-slider-head-alpha"
 target = "circle-colour-callback"
 kind = "detour"
 pattern = "C5 FA 10 5D 2C 62 F1 7E 08 11 5D 9C"
+already_pattern = "48 B8 ?? ?? ?? ?? ?? ?? ?? ?? FF E0"
 overwrite = 12
 asm = """
+    # this = ArgonMainCirclePiece; outerFill field is at +0x310.
+    # Its Alpha is 1 for normal circles and 0 for slider heads.
+    mov rdi, QWORD PTR [rbx+0x310]
+    mov rax, ${_target_drawable_alpha_getter:u64}
+    call rax
+
+    xorps xmm1, xmm1
+    ucomiss xmm0, xmm1
+    je .Lslider_head_alpha
+
     mov eax, ${circle_alpha:f32bits}
+    jmp .Lselected_alpha
+
+.Lslider_head_alpha:
+    mov eax, ${slider_head_alpha:f32bits}
+
+.Lselected_alpha:
     vmovd xmm3, eax
     vmovss DWORD PTR [rbp-0x190], xmm3
 """
 
 [[operations]]
-id = "slider-alpha-092"
-target = "slider-transformer"
+id = "slider-body-alpha-092"
+target = "slider-body-transformer"
 kind = "rip-float"
 pattern = "C5 FA 10 05 8D 01 00 00"
 displacement_offset = 4
 instruction_size = 8
-value = "slider_alpha"
+value = "slider_body_alpha"
 expect = [0.92, 0.98]
 
 [[operations]]
-id = "slider-alpha-098"
-target = "slider-transformer"
+id = "slider-body-alpha-098"
+target = "slider-body-transformer"
 kind = "rip-float"
 pattern = "C5 FA 10 05 87 01 00 00"
 displacement_offset = 4
 instruction_size = 8
-value = "slider_alpha"
+value = "slider_body_alpha"
 expect = [0.92, 0.98]
