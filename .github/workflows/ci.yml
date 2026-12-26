@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Python syntax
+        run: python -m py_compile osurp.py
+      - name: Validate patch files and config
+        run: python osurp.py --validate
+      - name: Assemble Argon trampoline
+        run: |
+          python - <<'PY'
+          import tomllib
+          import osurp
+          from pathlib import Path
+          patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
+          operation = next(op for op in patch['operations'] if op['kind'] == 'detour')
+          parameters = {
+              'circle_alpha': 0.5,
+              'slider_head_alpha': 0.4,
+              '_target_drawable_alpha_getter': 0x123456789ABC,
+          }
+          code = osurp.assemble_x64(operation['asm'], parameters)
+          assert code, 'assembled trampoline was empty'
+          print(f'assembled {len(code)} bytes')
+          PY
+      - name: Build startup hook
+        run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --nologo
