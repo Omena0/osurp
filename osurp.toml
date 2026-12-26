@@ -1,0 +1,11 @@
+[general]
+game = "~/osu/osu.AppImage"
+patch_dir = "patches"
+timeout = 1800
+poll_interval = 0.02
+
+[patches.argon-opacity]
+enabled = true
+circle_alpha = 0.50
+slider_head_alpha = 0.50
+slider_body_alpha = 0.50
