@@ -981,8 +981,6 @@ def main() -> int:
     running = find_running_osu_instances()
     if len(running) > 1:
         fail("multiple osu! instances are running; close the extras so OSURP can select one unambiguously")
-    authenticate_sudo()
-
     app: subprocess.Popen | None = None
     if running:
         launcher_pid = running[0]
@@ -992,12 +990,14 @@ def main() -> int:
                 f"osu! is already running (PID {launcher_pid}) but is not OSURP-instrumented: {reason}. "
                 "Close osu! completely and relaunch it through OSURP."
             )
+        authenticate_sudo()
         started_ns = 0
         print(f"[attach] Found OSURP-launched osu! instance: PID {launcher_pid}")
     else:
         game_dir = args.game_dir.expanduser() if args.game_dir else Path(general.get("game_dir", DEFAULT_GAME_DIR)).expanduser()
         configured_game = args.game or (Path(general["game"]).expanduser() if general.get("game") else None)
         appimage = find_appimage(game_dir, configured_game)
+        authenticate_sudo()
         env = os.environ.copy()
         env.update({
             "DOTNET_PerfMapEnabled": "3",
