@@ -1,18 +1,39 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 public static class StartupHook
 {
     private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> prepared = new();
 
+    private static int drawableAlphaPrepared;
+    private static int osuRulesetPrepared;
+    private static int patcherWaitStarted;
+
     public static void Initialize()
     {
+        if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") == "1")
+        {
+            string prefix = markerPrefix();
+            try
+            {
+                File.Delete(prefix + ".ready");
+                File.Delete(prefix + ".release");
+            }
+            catch (Exception ex)
+            {
+                Log("could not clear startup-gate markers: " + ex.Message);
+            }
+        }
+
         AppDomain.CurrentDomain.AssemblyLoad += (_, args) => TryPrepare(args.LoadedAssembly);
 
         foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
             TryPrepare(assembly);
 
+        WaitForPatcherIfReady();
         Log("startup hook installed; waiting for osu! ruleset assemblies");
     }
 
@@ -21,7 +42,10 @@ public static class StartupHook
         try
         {
             if (assembly.GetName().Name == "osu.Game.Rulesets.Osu")
+            {
                 PrepareOsuRuleset(assembly);
+                Volatile.Write(ref osuRulesetPrepared, 1);
+            }
 
             Type? drawableType = assembly.GetType("osu.Framework.Graphics.Drawable", throwOnError: false);
             if (drawableType != null)
@@ -30,14 +54,57 @@ public static class StartupHook
                     "get_Alpha",
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                 if (alphaGetter != null)
+                {
                     Prepare(alphaGetter, "osu.Framework.Graphics.Drawable.get_Alpha");
+                    Volatile.Write(ref drawableAlphaPrepared, 1);
+                }
             }
         }
         catch (Exception ex)
         {
             Log("assembly inspection failed for " + assembly.GetName().Name + ": " + ex);
         }
+
+        WaitForPatcherIfReady();
     }
+
+    private static void WaitForPatcherIfReady()
+    {
+        if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") != "1")
+            return;
+
+        if (Volatile.Read(ref drawableAlphaPrepared) == 0 || Volatile.Read(ref osuRulesetPrepared) == 0)
+            return;
+
+        if (Interlocked.CompareExchange(ref patcherWaitStarted, 1, 0) != 0)
+            return;
+
+        string prefix = markerPrefix();
+        string readyPath = prefix + ".ready";
+        string releasePath = prefix + ".release";
+
+        try
+        {
+            File.WriteAllText(readyPath, DateTimeOffset.UtcNow.ToString("O"));
+            Log("all requested JIT methods prepared; waiting for OSURP to install patches");
+
+            Stopwatch timeout = Stopwatch.StartNew();
+            while (!File.Exists(releasePath) && timeout.Elapsed < TimeSpan.FromSeconds(90))
+                Thread.Sleep(10);
+
+            if (File.Exists(releasePath))
+                Log("OSURP released startup gate: " + File.ReadAllText(releasePath).Trim());
+            else
+                Log("startup gate timed out after 90 seconds; continuing without waiting for OSURP");
+        }
+        catch (Exception ex)
+        {
+            Log("startup gate failed open: " + ex);
+        }
+    }
+
+    private static string markerPrefix() =>
+        Path.Combine(Path.GetTempPath(), "osurp-prejit-" + Environment.ProcessId);
 
     private static void PrepareOsuRuleset(Assembly assembly)
     {
