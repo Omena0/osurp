@@ -931,26 +931,37 @@ and fill. See patches/argon-opacity.patch and README.md for examples.
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Load and apply .patch files to osu!lazer JIT code")
-    parser.add_argument("--game", type=Path, help="AppImage path (default: ~/osu/osu.AppImage)")
-    parser.add_argument("--game-dir", type=Path, default=DEFAULT_GAME_DIR)
-    parser.add_argument("--patch-dir", type=Path, default=DEFAULT_PATCH_DIR)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="OSURP TOML config file")
+    parser.add_argument("--game", type=Path, help="AppImage path (default: configured game or ~/osu/osu.AppImage)")
+    parser.add_argument("--game-dir", type=Path, help="directory containing osu.AppImage")
+    parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
-    parser.add_argument("--validate", action="store_true", help="validate and list patch files, without launching osu!")
-    parser.add_argument("--timeout", type=int, default=WAIT_TIMEOUT, help="seconds to wait for JIT targets")
+    parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
+    parser.add_argument("--timeout", type=int, help="seconds to wait for JIT targets")
+    parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
     args = parser.parse_args()
+
+    config_path = args.config.expanduser().resolve()
+    config = load_config(config_path)
+    general = config.get("general", {})
+    if not isinstance(general, dict):
+        fail("[general] in osurp.toml must be a table")
 
     overrides: dict[str, str] = {}
     for item in args.set:
         if "=" not in item:
-            fail(f"invalid --set {item!r}; expected NAME=VALUE")
+            fail(f"invalid --set {item!r}; expected PATCH.PARAM=VALUE")
         name, value = item.split("=", 1)
         overrides[name] = value
 
-    patches = load_patches(args.patch_dir.expanduser(), overrides)
+    patch_dir = args.patch_dir.expanduser() if args.patch_dir else Path(general.get("patch_dir", "patches")).expanduser()
+    if not patch_dir.is_absolute():
+        patch_dir = (config_path.parent / patch_dir).resolve()
+    patches = load_patches(patch_dir, overrides, config)
     if not patches:
-        fail(f"no valid enabled .patch files found in {args.patch_dir}")
+        fail(f"no valid enabled .patch files found in {patch_dir}")
     if args.validate:
-        print(f"Validated {len(patches)} patch file(s). No process launched.")
+        print(f"Validated {len(patches)} patch file(s). No process launched or attached.")
         return 0
 
     all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = []
@@ -961,55 +972,126 @@ def main() -> int:
         (patch.patch_id, target["id"]): (patch, target) for patch, target in all_targets
     }
 
-    appimage = find_appimage(args.game_dir.expanduser(), args.game)
-    env = os.environ.copy()
-    env.update({"DOTNET_PerfMapEnabled": "3", "DOTNET_TieredCompilation": "0", "DOTNET_ReadyToRun": "0"})
-    started_ns = time.time_ns()
-    print(f"[launch] {appimage}")
-    print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} JIT target(s)")
-    app = subprocess.Popen([str(appimage)], cwd=str(appimage.parent), env=env)
-    print(f"[process] AppImage launcher PID {app.pid}")
-    print("[watch] Monitoring JIT perf maps. No manual map reload is required after patching.")
-    print("[watch] JIT targets are patched as soon as their method entries appear. Open a beatmap if a target is only compiled during gameplay.\n")
+    timeout = args.timeout if args.timeout is not None else int(general.get("timeout", WAIT_TIMEOUT))
+    poll_interval = args.poll_interval if args.poll_interval is not None else float(general.get("poll_interval", POLL_INTERVAL))
+    if timeout <= 0 or poll_interval <= 0:
+        fail("timeout and poll interval must be positive")
+
+    startup_hook = ensure_startup_hook()
+    running = find_running_osu_instances()
+    if len(running) > 1:
+        fail("multiple osu! instances are running; close the extras so OSURP can select one unambiguously")
+    authenticate_sudo()
+
+    app: subprocess.Popen | None = None
+    if running:
+        launcher_pid = running[0]
+        instrumented, reason = process_has_osurp_environment(launcher_pid, startup_hook)
+        if not instrumented:
+            fail(
+                f"osu! is already running (PID {launcher_pid}) but is not OSURP-instrumented: {reason}. "
+                "Close osu! completely and relaunch it through OSURP."
+            )
+        started_ns = 0
+        print(f"[attach] Found OSURP-launched osu! instance: PID {launcher_pid}")
+    else:
+        game_dir = args.game_dir.expanduser() if args.game_dir else Path(general.get("game_dir", DEFAULT_GAME_DIR)).expanduser()
+        configured_game = args.game or (Path(general["game"]).expanduser() if general.get("game") else None)
+        appimage = find_appimage(game_dir, configured_game)
+        env = os.environ.copy()
+        env.update({
+            "DOTNET_PerfMapEnabled": "3",
+            "DOTNET_TieredCompilation": "0",
+            "DOTNET_ReadyToRun": "0",
+        })
+        hook_paths = [p for p in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if p]
+        if str(startup_hook) not in hook_paths:
+            hook_paths.append(str(startup_hook))
+        env["DOTNET_STARTUP_HOOKS"] = os.pathsep.join(hook_paths)
+        started_ns = time.time_ns()
+        print(f"[launch] {appimage}")
+        print(f"[pre-jit] {startup_hook}")
+        print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets (including discovery dependencies)")
+        app = subprocess.Popen([str(appimage)], cwd=str(appimage.parent), env=env)
+        launcher_pid = app.pid
+        print(f"[process] AppImage launcher PID {launcher_pid}")
+
+    print("[watch] Each JIT target is discovered and patched independently.")
+    print("[watch] The startup hook pre-JITs known methods before gameplay, avoiding first-object opacity races.\n")
 
     failed = False
     done: set[tuple[str, str]] = set()
-    deadline = time.monotonic() + args.timeout
+    resolved_entries: dict[str, tuple[int, int, int, Path, str]] = {}
+    targets_for_lookup = [(patch.patch_id, target) for patch, target in all_targets]
+    deadline = time.monotonic() + timeout
     last_notice = 0.0
+    last_sudo_refresh = time.monotonic()
+    launcher_exit_reported = False
+
     while pending and time.monotonic() < deadline:
-        targets = [(patch.patch_id, target) for patch, target in pending.values()]
-        entries = find_target_entries(app.pid, started_ns, targets)
+        entries = find_target_entries(launcher_pid, started_ns, targets_for_lookup)
+        resolved_entries.update(entries)
+
         for key, (patch, target) in list(pending.items()):
-            entry = entries.get(f"{patch.patch_id}/{target['id']}")
+            target_key = f"{patch.patch_id}/{target['id']}"
+            entry = resolved_entries.get(target_key)
             if entry is None:
                 continue
+
             pid, address, size, map_path, method_name = entry
-            print(f"[target] {patch.patch_id}/{target['id']}: PID {pid}, 0x{address:x}+0x{size:x}")
+            dependencies = target.get("requires", [])
+            unresolved = [
+                dependency for dependency in dependencies
+                if f"{patch.patch_id}/{dependency}" not in resolved_entries
+            ]
+            if unresolved:
+                continue
+
+            if target.get("discovery_only"):
+                print(f"[dependency] {target_key}: {method_name} at 0x{address:x}")
+                done.add(key)
+                del pending[key]
+                continue
+
+            extra_parameters: dict[str, Any] = {}
+            for dependency in dependencies:
+                dependency_entry = resolved_entries[f"{patch.patch_id}/{dependency}"]
+                extra_name = "_target_" + dependency.replace("-", "_")
+                extra_parameters[extra_name] = dependency_entry[1]
+
+            print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
             print(f"         {method_name}")
-            rc = run_privileged_patch(pid, address, size, patch, target["id"])
+            rc = run_privileged_patch(pid, address, size, patch, target["id"], extra_parameters)
             if rc == 0:
                 done.add(key)
                 del pending[key]
             else:
-                print(f"[failed] {patch.patch_id}/{target['id']} (worker exit {rc}); leaving target pending", file=sys.stderr)
+                print(f"[failed] {target_key} (worker exit {rc}); not retrying this target", file=sys.stderr)
                 failed = True
                 del pending[key]
+
         now = time.monotonic()
+        if os.geteuid() != 0 and now - last_sudo_refresh >= 25:
+            refresh_sudo_ticket()
+            last_sudo_refresh = now
+
         if pending and now - last_notice >= 10:
-            names = ", ".join(f"{patch.patch_id}/{target_id}" for (patch_id, target_id), (patch, target) in pending.items())
+            names = ", ".join(f"{patch_id}/{target_id}" for (patch_id, target_id) in pending)
             print(f"[watch] Waiting for: {names}")
             last_notice = now
-        if app.poll() is not None:
-            print(f"[warning] AppImage launcher exited ({app.returncode}); checking for child game process perf maps")
-        time.sleep(POLL_INTERVAL)
+
+        if app is not None and app.poll() is not None and not launcher_exit_reported:
+            print(f"[warning] AppImage launcher exited ({app.returncode}); continuing to monitor its game process")
+            launcher_exit_reported = True
+        time.sleep(poll_interval)
 
     if pending:
-        print("[timeout] Uncompiled targets:")
+        print("[timeout] JIT targets not discovered:")
         for (patch_id, target_id), (patch, target) in pending.items():
             print(f"  {patch_id}/{target_id}")
         failed = True
     if done:
-        print(f"[done] Applied {len(done)} target group(s).")
+        print(f"[done] Completed {len(done)} target(s), including discovery-only dependencies.")
     return 1 if failed else 0
 
 
