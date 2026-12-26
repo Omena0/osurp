@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.1.0"
+version = "1.1.1"
 format = 1
 enabled = true
 author = "Omena0"
@@ -29,7 +29,8 @@ max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
 # The Alpha getter is discovered separately and supplied to the circle callback
-# trampoline. outerFill.Alpha is 1 for normal hit circles and 0 for slider heads.
+# trampoline. outerFill.Alpha is 1 for normal hit circles and 0 for slider heads
+# when LoadComplete initially applies the accent colour.
 
 [[targets]]
 id = "drawable-alpha-getter"
@@ -59,20 +60,56 @@ pattern = "C5 FA 10 5D 2C 62 F1 7E 08 11 5D 9C"
 already_pattern = "48 B8 ?? ?? ?? ?? ?? ?? ?? ?? FF E0"
 overwrite = 12
 asm = """
+    # Preserve the interrupted method state. The getter is a leaf field load,
+    # but this detour must preserve the live SIMD state and stack alignment.
+    pushfq
+    push rax
+    push rdi
+    push r11
+
+    # Align RSP for the SysV x86-64 call; retain its exact prior value.
+    mov r11, rsp
+    and rsp, -16
+    sub rsp, 64
+    mov QWORD PTR [rsp+48], r11
+
+    movdqu XMMWORD PTR [rsp], xmm0
+    movdqu XMMWORD PTR [rsp+16], xmm1
+
     # this = ArgonMainCirclePiece; outerFill field is at +0x310.
-    # Its Alpha is 1 for normal circles and 0 for slider heads.
     mov rdi, QWORD PTR [rbx+0x310]
     mov rax, ${_target_drawable_alpha_getter:u64}
     call rax
 
     xorps xmm1, xmm1
     ucomiss xmm0, xmm1
-    je .Lslider_head_alpha
+    sete BYTE PTR [rsp+32]
 
+    movdqu xmm1, XMMWORD PTR [rsp+16]
+    movdqu xmm0, XMMWORD PTR [rsp]
+
+    # The branch is taken before restoring RFLAGS; each path restores the
+    # original flags and registers before continuing the intercepted method.
+    cmp BYTE PTR [rsp+32], 0
+    jne .Lslider_restore
+
+.Lcircle_restore:
+    mov r11, QWORD PTR [rsp+48]
+    mov rsp, r11
+    pop r11
+    pop rdi
+    pop rax
+    popfq
     mov eax, ${circle_alpha:f32bits}
     jmp .Lselected_alpha
 
-.Lslider_head_alpha:
+.Lslider_restore:
+    mov r11, QWORD PTR [rsp+48]
+    mov rsp, r11
+    pop r11
+    pop rdi
+    pop rax
+    popfq
     mov eax, ${slider_head_alpha:f32bits}
 
 .Lselected_alpha:
