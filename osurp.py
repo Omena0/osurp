@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""osu! Runtime Patcher (OSURP)
+
+Loads declarative .patch files, launches the official osu! AppImage and applies
+validated patches to matching .NET JIT methods as they appear in perf maps.
+
+Linux x86_64 only. No game files are modified.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import math
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+VERSION = "0.1.0"
+DEFAULT_GAME_DIR = Path.home() / "osu"
+DEFAULT_PATCH_DIR = Path(__file__).resolve().parent / "patches"
+POLL_INTERVAL = 0.15
+WAIT_TIMEOUT = 30 * 60
+
+# Linux x86_64 ptrace and syscall definitions.
+PTRACE_WALL = 0x40000000
+PTRACE_PEEKDATA = 2
+PTRACE_POKEDATA = 5
+PTRACE_ATTACH = 16
+PTRACE_DETACH = 17
+PTRACE_SINGLESTEP = 9
+PTRACE_GETREGS = 12
+PTRACE_SETREGS = 13
+SYS_MPROTECT = 10
+SYS_MMAP = 9
+SYS_MUNMAP = 11
+PROT_READ = 1
+PROT_WRITE = 2
+PROT_EXEC = 4
+MAP_PRIVATE = 0x02
+MAP_ANONYMOUS = 0x20
+WORD_SIZE = ctypes.sizeof(ctypes.c_long)
+WORD_MASK = (1 << (WORD_SIZE * 8)) - 1
+
+PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):(f32bits|f32|u32|i32|u64|hex)\}")
+
+
+def fail(message: str, code: int = 1) -> NoReturn:
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def f32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def parse_float(value: Any, label: str) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}: expected a floating-point number")
+    if not math.isfinite(result) or not 0.0 <= result <= 1.0:
+        raise ValueError(f"{label}: value must be finite and between 0.0 and 1.0")
+    return result
+
+
+def parse_pattern(text: str) -> tuple[bytes, bytes]:
+    """Parse byte signatures, supporting ?? wildcards and nibble wildcards."""
+    values = bytearray()
+    masks = bytearray()
+    for token in text.replace(",", " ").split():
+        if len(token) != 2:
+            raise ValueError(f"invalid pattern token {token!r}; expected two hex/wildcard chars")
+        value = mask = 0
+        for shift, char in ((4, token[0]), (0, token[1])):
+            if char == "?":
+                continue
+            try:
+                nibble = int(char, 16)
+            except ValueError:
+                raise ValueError(f"invalid pattern token {token!r}")
+            value |= nibble << shift
+            mask |= 0xF << shift
+        values.append(value)
+        masks.append(mask)
+    if not values:
+        raise ValueError("empty byte pattern")
+    return bytes(values), bytes(masks)
+
+
+def find_pattern(data: bytes, pattern: bytes, mask: bytes) -> list[int]:
+    hits: list[int] = []
+    plen = len(pattern)
+    for offset in range(0, len(data) - plen + 1):
+        if all((data[offset + i] & mask[i]) == (pattern[i] & mask[i]) for i in range(plen)):
+            hits.append(offset)
+    return hits
+
+
+def parse_hex_template(text: str, variables: dict[str, Any]) -> bytes:
+    """Parse raw hex bytes with typed value placeholders."""
+    rendered = render_template(text, variables)
+    try:
+        return bytes.fromhex(rendered)
+    except ValueError as exc:
+        raise ValueError(f"invalid hex byte template: {exc}") from exc
+
+
+def render_template(text: str, variables: dict[str, Any]) -> str:
+    def replace(match: re.Match[str]) -> str:
+        name, fmt = match.groups()
+        if name not in variables:
+            raise ValueError(f"unknown patch parameter {name!r}")
+        value = variables[name]
+        if fmt == "f32bits":
+            return f"0x{f32_bits(float(value)):08x}"
+        if fmt == "f32":
+            return repr(float(value))
+        if fmt == "u32":
+            return f"0x{int(value) & 0xffffffff:x}"
+        if fmt == "i32":
+            return str(int(value))
+        if fmt == "u64":
+            return f"0x{int(value) & 0xffffffffffffffff:x}"
+        if fmt == "hex":
+            return str(value)
+        raise AssertionError(fmt)
+    return PLACEHOLDER_RE.sub(replace, text)
+
+
+def resolve_parameters(patch: dict[str, Any], overrides: dict[str, str]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, spec in patch.get("parameters", {}).items():
+        kind = spec.get("type", "float")
+        raw: Any = spec.get("default")
+        override = overrides.get(f"{patch['patch']['id']}.{name}", overrides.get(name))
+        if override is not None:
+            raw = override
+        if raw is None:
+            raise ValueError(f"parameter {name!r} has no default")
+        if kind == "float":
+            value = parse_float(raw, f"{patch['patch']['id']}.{name}")
+            low = float(spec.get("min", 0.0))
+            high = float(spec.get("max", 1.0))
+            if not low <= value <= high:
+                raise ValueError(f"parameter {name!r} must be between {low} and {high}")
+            result[name] = value
+        elif kind == "int":
+            value = int(raw, 0) if isinstance(raw, str) else int(raw)
+            low = int(spec.get("min", -(1 << 31)))
+            high = int(spec.get("max", (1 << 31) - 1))
+            if not low <= value <= high:
+                raise ValueError(f"parameter {name!r} must be between {low} and {high}")
+            result[name] = value
+        elif kind == "bool":
+            if isinstance(raw, bool):
+                result[name] = raw
+            elif str(raw).lower() in ("true", "1", "yes", "on"):
+                result[name] = True
+            elif str(raw).lower() in ("false", "0", "no", "off"):
+                result[name] = False
+            else:
+                raise ValueError(f"parameter {name!r} must be boolean")
+        elif kind == "string":
+            result[name] = str(raw)
+        else:
+            raise ValueError(f"unsupported parameter type {kind!r} for {name!r}")
+    return result
+
+
+@dataclass(frozen=True)
+class LoadedPatch:
+    path: Path
+    document: dict[str, Any]
+    parameters: dict[str, Any]
+
+    @property
+    def patch_id(self) -> str:
+        return self.document["patch"]["id"]
+
+
+def load_patches(directory: Path, overrides: dict[str, str]) -> list[LoadedPatch]:
+    directory.mkdir(parents=True, exist_ok=True)
+    loaded: list[LoadedPatch] = []
+    seen: set[str] = set()
+    for path in sorted(directory.glob("*.patch")):
+        try:
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+            meta = document.get("patch")
+            if not isinstance(meta, dict) or not meta.get("id"):
+                raise ValueError("missing [patch].id")
+            if meta["id"] in seen:
+                raise ValueError(f"duplicate patch id {meta['id']!r}")
+            seen.add(meta["id"])
+            if not meta.get("enabled", True):
+                print(f"[skip] {meta['id']}: disabled")
+                continue
+            if int(meta.get("format", 1)) != 1:
+                raise ValueError(f"unsupported patch format version {meta.get('format')!r}")
+            targets = document.get("targets", [])
+            operations = document.get("operations", [])
+            if not targets or not operations:
+                raise ValueError("patch needs at least one [[targets]] and [[operations]] entry")
+            target_ids = {target.get("id") for target in targets}
+            if None in target_ids or len(target_ids) != len(targets):
+                raise ValueError("target IDs must be present and unique")
+            for target in targets:
+                if target.get("source", "perf-map") != "perf-map":
+                    raise ValueError(f"target {target['id']!r}: this build supports source='perf-map' only")
+                if not any(target.get(key) for key in ("method", "method_contains", "method_regex")):
+                    raise ValueError(f"target {target['id']!r} needs method, method_contains, or method_regex")
+            for operation in operations:
+                if operation.get("target") not in target_ids:
+                    raise ValueError(f"operation {operation.get('id')!r} references unknown target {operation.get('target')!r}")
+            params = resolve_parameters(document, overrides)
+            loaded.append(LoadedPatch(path, document, params))
+            print(f"[load] {meta['id']} v{meta.get('version', '0')}: {path.name} ({len(targets)} targets, {len(operations)} operations)")
+        except Exception as exc:
+            print(f"[invalid] {path.name}: {exc}", file=sys.stderr)
+    return loaded
+
+
+def find_appimage(game_dir: Path, explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        path = explicit.expanduser().resolve()
+    else:
+        matches = [p for p in game_dir.iterdir() if p.is_file() and p.name.lower() == "osu.appimage"] if game_dir.is_dir() else []
+        if len(matches) != 1:
+            fail(f"could not uniquely find osu.AppImage in {game_dir}; use --game")
+        path = matches[0].resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        fail(f"AppImage does not exist or is not executable: {path}")
+    return path
+
+
+def process_is_related(pid: int, launcher_pid: int) -> bool:
+    """Accept the launcher itself or a descendant process."""
+    current = pid
+    for _ in range(12):
+        if current == launcher_pid:
+            return True
+        try:
+            stat = Path(f"/proc/{current}/stat").read_text()
+            close = stat.rfind(")")
+            fields = stat[close + 2:].split()
+            current = int(fields[1])  # ppid follows state
+        except (OSError, ValueError, IndexError):
+            return False
+        if current <= 1:
+            return False
+    return False
+
+
+def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
+    result: list[tuple[int, int, str]] = []
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return result
+    for line in lines:
+        fields = line.split(maxsplit=2)
+        if len(fields) != 3:
+            continue
+        try:
+            address, size = int(fields[0], 16), int(fields[1], 16)
+        except ValueError:
+            continue
+        result.append((address, size, fields[2]))
+    return result
+
+
+def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
+    mappings: list[tuple[int, int, str, str]] = []
+    for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 2:
+            continue
+        try:
+            start, end = (int(value, 16) for value in fields[0].split("-", 1))
+        except ValueError:
+            continue
+        mappings.append((start, end, fields[1], fields[5] if len(fields) > 5 else ""))
+    return mappings
+
+
+def address_is_mapped(pid: int, address: int, size: int = 1) -> bool:
+    try:
+        for start, end, perms, _ in process_mappings(pid):
+            if "r" in perms and start <= address and address + size <= end:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def target_matches(target: dict[str, Any], name: str) -> bool:
+    if target.get("method_contains"):
+        return all(fragment in name for fragment in target["method_contains"])
+    if target.get("method_regex"):
+        return re.search(target["method_regex"], name) is not None
+    if target.get("method"):
+        return target["method"] in name
+    raise ValueError(f"target {target.get('id')!r} needs method, method_contains, or method_regex")
+
+
+def find_target_entries(launcher_pid: int, started_ns: int, targets: list[tuple[str, dict[str, Any]]]) -> dict[str, tuple[int, int, int, Path, str]]:
+    """Find targets across all loaded patches; IDs are namespaced by patch ID."""
+    found: dict[str, tuple[int, int, int, Path, str]] = {}
+    for path in Path("/tmp").glob("perf-*.map"):
+        try:
+            stat = path.stat()
+            if stat.st_mtime_ns < started_ns:
+                continue
+        except OSError:
+            continue
+        match = re.fullmatch(r"perf-(\d+)\.map", path.name)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        if not Path(f"/proc/{pid}").exists() or not process_is_related(pid, launcher_pid):
+            continue
+        entries = parse_perf_map(path)
+        for patch_id, target in targets:
+            target_id = target["id"]
+            key = f"{patch_id}/{target_id}"
+            if key in found:
+                continue
+            matches = [entry for entry in entries if target_matches(target, entry[2])]
+            matches = [entry for entry in matches if entry[1] >= int(target.get("min_size", 1)) and address_is_mapped(pid, entry[0], entry[1])]
+            if matches:
+                # Choose the latest/highest-address version if tiered compilation ever creates duplicates.
+                address, size, name = matches[-1]
+                found[key] = (pid, address, size, path, name)
+    return found
+
+
+# --------------------------- ptrace backend -------------------------------
+class UserRegsStruct(ctypes.Structure):
+    _fields_ = [
+        ("r15", ctypes.c_ulonglong), ("r14", ctypes.c_ulonglong),
+        ("r13", ctypes.c_ulonglong), ("r12", ctypes.c_ulonglong),
+        ("rbp", ctypes.c_ulonglong), ("rbx", ctypes.c_ulonglong),
+        ("r11", ctypes.c_ulonglong), ("r10", ctypes.c_ulonglong),
+        ("r9", ctypes.c_ulonglong), ("r8", ctypes.c_ulonglong),
+        ("rax", ctypes.c_ulonglong), ("rcx", ctypes.c_ulonglong),
+        ("rdx", ctypes.c_ulonglong), ("rsi", ctypes.c_ulonglong),
+        ("rdi", ctypes.c_ulonglong), ("orig_rax", ctypes.c_ulonglong),
+        ("rip", ctypes.c_ulonglong), ("cs", ctypes.c_ulonglong),
+        ("eflags", ctypes.c_ulonglong), ("rsp", ctypes.c_ulonglong),
+        ("ss", ctypes.c_ulonglong), ("fs_base", ctypes.c_ulonglong),
+        ("gs_base", ctypes.c_ulonglong), ("ds", ctypes.c_ulonglong),
+        ("es", ctypes.c_ulonglong), ("fs", ctypes.c_ulonglong),
+        ("gs", ctypes.c_ulonglong),
+    ]
+
+
+def get_libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    libc.ptrace.restype = ctypes.c_long
+    return libc
+
+
+def ptrace_call(libc, request: int, tid: int, address: int = 0, data: int = 0) -> int:
+    ctypes.set_errno(0)
+    result = libc.ptrace(request, tid, ctypes.c_void_p(address), ctypes.c_void_p(data & WORD_MASK))
+    error = ctypes.get_errno()
+    if result == -1 and error:
+        raise OSError(error, os.strerror(error), f"ptrace(request={request}, tid={tid}, addr=0x{address:x})")
+    return int(result) & WORD_MASK
+
+
+def ptrace_pointer(libc, request: int, tid: int, address: int, pointer) -> int:
+    ctypes.set_errno(0)
+    result = libc.ptrace(request, tid, ctypes.c_void_p(address), pointer)
+    error = ctypes.get_errno()
+    if result == -1 and error:
+        raise OSError(error, os.strerror(error), f"ptrace(request={request}, tid={tid}, addr=0x{address:x})")
+    return int(result) & WORD_MASK
+
+
+def wait_for_stop(tid: int) -> None:
+    while True:
+        waited, status = os.waitpid(tid, PTRACE_WALL)
+        if waited != tid:
+            raise RuntimeError(f"waitpid returned {waited}, expected {tid}")
+        if os.WIFSTOPPED(status):
+            return
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            raise ProcessLookupError(f"thread {tid} exited while attaching")
+
+
+def list_tids(pid: int) -> set[int]:
+    try:
+        return {int(p.name) for p in Path(f"/proc/{pid}/task").iterdir() if p.name.isdigit()}
+    except OSError:
+        return set()
+
+
+def detach_all(libc, tids: list[int]) -> None:
+    for tid in reversed(tids):
+        try:
+            ptrace_call(libc, PTRACE_DETACH, tid)
+        except OSError as exc:
+            if exc.errno not in (errno.ESRCH, errno.ECHILD):
+                print(f"[warning] detach TID {tid}: {exc}", file=sys.stderr)
+
+
+def attach_all_threads(libc, pid: int) -> list[int]:
+    attached: list[int] = []
+    attached_set: set[int] = set()
+    stable = 0
+    deadline = time.monotonic() + 15
+    try:
+        while time.monotonic() < deadline:
+            pending = sorted(list_tids(pid) - attached_set)
+            if not pending and not attached_set:
+                raise ProcessLookupError(f"process {pid} has no threads")
+            for tid in pending:
+                try:
+                    ptrace_call(libc, PTRACE_ATTACH, tid)
+                    wait_for_stop(tid)
+                    attached.append(tid)
+                    attached_set.add(tid)
+                except OSError as exc:
+                    if exc.errno == errno.ESRCH:
+                        continue
+                    raise
+                except ChildProcessError:
+                    continue
+            current = list_tids(pid)
+            if current and current.issubset(attached_set):
+                stable += 1
+                if stable >= 2:
+                    return attached
+            else:
+                stable = 0
+            time.sleep(0.02)
+        raise TimeoutError("could not stop all target threads within 15 seconds")
+    except Exception:
+        detach_all(libc, attached)
+        raise
+
+
+def peek_word(libc, tid: int, address: int) -> int:
+    return ptrace_call(libc, PTRACE_PEEKDATA, tid, address)
+
+
+def read_remote(libc, tid: int, address: int, length: int) -> bytes:
+    if length <= 0:
+        return b""
+    first = address & ~(WORD_SIZE - 1)
+    last = (address + length + WORD_SIZE - 1) & ~(WORD_SIZE - 1)
+    data = bytearray()
+    for cursor in range(first, last, WORD_SIZE):
+        data.extend(peek_word(libc, tid, cursor).to_bytes(WORD_SIZE, "little"))
+    offset = address - first
+    return bytes(data[offset:offset + length])
+
+
+def write_remote(libc, tid: int, address: int, payload: bytes) -> None:
+    first = address & ~(WORD_SIZE - 1)
+    last = (address + len(payload) + WORD_SIZE - 1) & ~(WORD_SIZE - 1)
+    for cursor in range(first, last, WORD_SIZE):
+        word = bytearray(peek_word(libc, tid, cursor).to_bytes(WORD_SIZE, "little"))
+        lo, hi = max(address, cursor), min(address + len(payload), cursor + WORD_SIZE)
+        word[lo - cursor:hi - cursor] = payload[lo - address:hi - address]
+        ptrace_call(libc, PTRACE_POKEDATA, tid, cursor, int.from_bytes(word, "little"))
+
+
+def find_vdso_syscall(libc, tid: int, pid: int) -> int:
+    for start, end, perms, name in process_mappings(pid):
+        if name == "[vdso]" and "x" in perms:
+            blob = read_remote(libc, tid, start, end - start)
+            offset = blob.find(b"\x0f\x05")
+            if offset >= 0:
+                return start + offset
+    raise RuntimeError("could not locate syscall instruction in target [vdso]")
+
+
+def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tuple[int, ...]) -> int:
+    original = UserRegsStruct()
+    ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(original))
+    modified = UserRegsStruct.from_buffer_copy(original)
+    padded = (*args, 0, 0, 0, 0, 0, 0)[:6]
+    modified.rax = number
+    modified.orig_rax = ctypes.c_ulonglong(-1).value
+    modified.rdi, modified.rsi, modified.rdx, modified.r10, modified.r8, modified.r9 = padded
+    modified.rip = syscall_address
+    try:
+        ptrace_pointer(libc, PTRACE_SETREGS, tid, 0, ctypes.byref(modified))
+        ptrace_call(libc, PTRACE_SINGLESTEP, tid)
+        wait_for_stop(tid)
+        after = UserRegsStruct()
+        ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(after))
+        result = ctypes.c_longlong(after.rax).value
+    finally:
+        ptrace_pointer(libc, PTRACE_SETREGS, tid, 0, ctypes.byref(original))
+    if -4095 <= result < 0:
+        raise OSError(-result, os.strerror(-result), f"remote syscall {number}")
+    return result
+
+
+def mprotect_pages(libc, tid: int, syscall_address: int, pid: int, writes: list[tuple[int, bytes]]) -> list[tuple[int, int]]:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    maps = process_mappings(pid)
+    pages: dict[int, int] = {}
+    for address, payload in writes:
+        if not payload:
+            continue
+        first = address & ~(page_size - 1)
+        last = (address + len(payload) - 1) & ~(page_size - 1)
+        for page in range(first, last + 1, page_size):
+            mapping = next((m for m in maps if m[0] <= page and page + page_size <= m[1]), None)
+            if mapping is None:
+                raise RuntimeError(f"address 0x{page:x} is not in a complete mapped page")
+            perms = mapping[2]
+            prot = (PROT_READ if "r" in perms else 0) | (PROT_WRITE if "w" in perms else 0) | (PROT_EXEC if "x" in perms else 0)
+            pages[page] = prot
+    changed: list[tuple[int, int]] = []
+    try:
+        for page, old_prot in sorted(pages.items()):
+            if old_prot & PROT_WRITE:
+                continue
+            # W^X: stop all threads, switch RX/R to RW, patch, then restore.
+            new_prot = (old_prot | PROT_READ | PROT_WRITE) & ~PROT_EXEC
+            remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (page, page_size, new_prot))
+            changed.append((page, old_prot))
+        return changed
+    except Exception:
+        restore_protections(libc, tid, syscall_address, changed)
+        raise
+
+
+def restore_protections(libc, tid: int, syscall_address: int, changed: list[tuple[int, int]]) -> None:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    errors = []
+    for page, old_prot in reversed(changed):
+        try:
+            remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (page, page_size, old_prot))
+        except Exception as exc:
+            errors.append(f"0x{page:x}: {exc}")
+    if errors:
+        raise RuntimeError("failed to restore memory permissions: " + "; ".join(errors))
+
+
+def absolute_jump(address: int) -> bytes:
+    return b"\x48\xb8" + struct.pack("<Q", address) + b"\xff\xe0"  # movabs rax; jmp rax
+
+
+def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
+    if shutil.which("as") is None or shutil.which("objcopy") is None:
+        raise RuntimeError("GNU binutils (as and objcopy) are required for .patch asm blocks")
+    rendered = render_template(source, parameters)
+    wrapper = ".intel_syntax noprefix\n.text\n.global osurp_patch_entry\nosurp_patch_entry:\n" + rendered + "\n"
+    with tempfile.TemporaryDirectory(prefix="osurp-asm-") as temp_dir:
+        source_path = Path(temp_dir) / "patch.s"
+        object_path = Path(temp_dir) / "patch.o"
+        binary_path = Path(temp_dir) / "patch.bin"
+        source_path.write_text(wrapper, encoding="utf-8")
+        subprocess.run(["as", "--64", "-o", str(object_path), str(source_path)], check=True, capture_output=True, text=True)
+        subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(object_path), str(binary_path)], check=True, capture_output=True, text=True)
+        return binary_path.read_bytes()
+
+
+def allocate_trampoline(libc, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    address = remote_syscall(libc, tid, syscall_address, SYS_MMAP,
+                             (0, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, WORD_MASK, 0))
+    try:
+        write_remote(libc, tid, address, code)
+        remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (address, page_size, PROT_READ | PROT_EXEC))
+        if read_remote(libc, tid, address, len(code)) != code:
+            raise RuntimeError("trampoline byte verification failed")
+        return address, page_size
+    except Exception:
+        try:
+            remote_syscall(libc, tid, syscall_address, SYS_MUNMAP, (address, page_size))
+        except Exception:
+            pass
+        raise
+
+
+@dataclass
+class PlannedWrite:
+    address: int
+    data: bytes
+    original: bytes
+    label: str
+
+
+def build_writes_for_target(
+    pid: int, tid: int, syscall_address: int, target_address: int, target_size: int,
+    target_ops: list[dict[str, Any]], parameters: dict[str, Any],
+    allocations: list[tuple[int, int]],
+) -> list[PlannedWrite]:
+    code = read_remote(get_libc(), tid, target_address, target_size)
+    writes: list[PlannedWrite] = []
+    for op in target_ops:
+        op_id = op.get("id", "<unnamed>")
+        kind = op.get("kind")
+        if kind not in {"detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill"}:
+            raise ValueError(f"operation {op_id}: unsupported kind {kind!r}")
+        pattern_text = op.get("pattern")
+        matches: list[int] = []
+        pattern = mask = b""
+        if pattern_text:
+            pattern, mask = parse_pattern(pattern_text)
+            matches = find_pattern(code, pattern, mask)
+            expected_count = int(op.get("matches", 1))
+            if len(matches) != expected_count:
+                raise RuntimeError(f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}")
+        if kind == "detour":
+            offset = matches[0]
+            overwrite = int(op["overwrite"])
+            if overwrite < 12 or overwrite > target_size - offset:
+                raise ValueError(f"operation {op_id}: detour overwrite must be >=12 and inside target method")
+            asm_code = assemble_x64(op["asm"], parameters)
+            resume = target_address + offset + overwrite
+            trampoline_code = asm_code + absolute_jump(resume)
+            trampoline, size = allocate_trampoline(get_libc(), tid, syscall_address, pid, trampoline_code)
+            allocations.append((trampoline, size))
+            jump = absolute_jump(trampoline)
+            patch = jump + b"\x90" * (overwrite - len(jump))
+            address = target_address + offset
+            original = code[offset:offset + overwrite]
+            writes.append(PlannedWrite(address, patch, original, op_id))
+        elif kind in {"rip-float", "rip-int"}:
+            offset = matches[0]
+            disp_offset = int(op.get("displacement_offset", 4))
+            instruction_size = int(op.get("instruction_size", 8))
+            disp = int.from_bytes(code[offset + disp_offset:offset + disp_offset + 4], "little", signed=True)
+            destination = target_address + offset + instruction_size + disp
+            if kind == "rip-float":
+                value_ref = op.get("value")
+                value = parameters[value_ref] if isinstance(value_ref, str) and value_ref in parameters else float(value_ref)
+                data = struct.pack("<f", float(value))
+            else:
+                value_ref = op.get("value")
+                value = parameters[value_ref] if isinstance(value_ref, str) and value_ref in parameters else int(value_ref)
+                width = int(op.get("width", 4))
+                data = int(value).to_bytes(width, "little", signed=bool(op.get("signed", False)))
+            old = read_remote(get_libc(), tid, destination, len(data))
+            expected_values = op.get("expect")
+            if expected_values is not None:
+                allowed = []
+                for expected in expected_values:
+                    if kind == "rip-float":
+                        allowed.append(struct.pack("<f", float(expected)))
+                    else:
+                        allowed.append(int(expected).to_bytes(len(data), "little", signed=bool(op.get("signed", False))))
+                if old not in allowed and old != data:
+                    raise RuntimeError(f"operation {op_id}: referenced data was unexpected: {old.hex(' ')}")
+            writes.append(PlannedWrite(destination, data, old, op_id))
+        elif kind == "replace":
+            offset = matches[0]
+            data = parse_hex_template(op["bytes"], parameters)
+            if len(data) != len(pattern):
+                raise ValueError(f"operation {op_id}: replacement must be same length as signature")
+            writes.append(PlannedWrite(target_address + offset, data, code[offset:offset + len(data)], op_id))
+        elif kind == "nop":
+            offset = matches[0]
+            length = int(op.get("length", len(pattern)))
+            writes.append(PlannedWrite(target_address + offset, b"\x90" * length, code[offset:offset + length], op_id))
+        elif kind in {"write", "float", "fill"}:
+            offset = int(op.get("offset", 0))
+            address = target_address + offset
+            if kind == "write":
+                data = parse_hex_template(op["bytes"], parameters)
+            elif kind == "float":
+                value_ref = op["value"]
+                value = parameters[value_ref] if isinstance(value_ref, str) else float(value_ref)
+                data = struct.pack("<f", float(value))
+            else:
+                data = bytes([int(op.get("byte", 0x90)) & 0xff]) * int(op["length"])
+            old = read_remote(get_libc(), tid, address, len(data))
+            if "expect_bytes" in op and old != bytes.fromhex(op["expect_bytes"]):
+                raise RuntimeError(f"operation {op_id}: offset bytes did not match expect_bytes")
+            writes.append(PlannedWrite(address, data, old, op_id))
+    return writes
+
+
+def apply_target_patch(pid: int, target_address: int, target_size: int,
+                        operations: list[dict[str, Any]], parameters: dict[str, Any]) -> None:
+    if platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
+        raise RuntimeError("OSURP currently supports Linux x86_64 only")
+    if os.geteuid() != 0:
+        raise RuntimeError("internal patch worker must run as root")
+    libc = get_libc()
+    tids = attach_all_threads(libc, pid)
+    allocations: list[tuple[int, int]] = []
+    changed_pages: list[tuple[int, int]] = []
+    applied: list[PlannedWrite] = []
+    try:
+        tid = pid if pid in tids else tids[0]
+        syscall_address = find_vdso_syscall(libc, tid, pid)
+        writes = build_writes_for_target(pid, tid, syscall_address, target_address, target_size,
+                                         operations, parameters, allocations)
+        if not writes:
+            raise RuntimeError("patch group produced no writes")
+        # Prevent two patch operations from silently overwriting one another.
+        for i, current in enumerate(writes):
+            for other in writes[:i]:
+                if current.address < other.address + len(other.data) and other.address < current.address + len(current.data):
+                    raise RuntimeError(f"overlapping patch operations: {other.label!r} and {current.label!r}")
+        changed_pages = mprotect_pages(libc, tid, syscall_address, pid, [(w.address, w.data) for w in writes])
+        try:
+            for write in writes:
+                write_remote(libc, tid, write.address, write.data)
+                applied.append(write)
+            for write in writes:
+                if read_remote(libc, tid, write.address, len(write.data)) != write.data:
+                    raise RuntimeError(f"verification failed for operation {write.label!r}")
+        except Exception:
+            # Best-effort transaction rollback before restoring protections.
+            for write in reversed(applied):
+                try:
+                    write_remote(libc, tid, write.address, write.original)
+                except Exception as rollback_error:
+                    print(f"[critical] rollback failed for {write.label}: {rollback_error}", file=sys.stderr)
+            raise
+        restore_protections(libc, tid, syscall_address, changed_pages)
+        changed_pages.clear()
+        print(f"[applied] PID {pid}: {len(writes)} memory write(s)")
+        for write in writes:
+            print(f"  {write.label}: 0x{write.address:x} <- {write.data.hex(' ')}")
+        for address, size in allocations:
+            print(f"  trampoline: 0x{address:x} ({size} bytes allocated)")
+    finally:
+        if changed_pages:
+            try:
+                tid = pid if pid in tids else tids[0]
+                restore_protections(libc, tid, syscall_address, changed_pages)
+            except Exception as exc:
+                print(f"[critical] could not restore page permissions: {exc}", file=sys.stderr)
+        detach_all(libc, tids)
+
+
+def helper_main(args: list[str]) -> int:
+    if len(args) != 7:
+        fail("invalid internal worker arguments")
+    pid = int(args[1], 0)
+    address = int(args[2], 0)
+    size = int(args[3], 0)
+    patch_path = Path(args[4])
+    target_id = args[5]
+    params = tomllib.loads(args[6])
+    doc = tomllib.loads(patch_path.read_text(encoding="utf-8"))
+    ops = [op for op in doc.get("operations", []) if op.get("target") == target_id]
+    apply_target_patch(pid, address, size, ops, params)
+    return 0
+
+
+def run_privileged_patch(pid: int, address: int, size: int, patch: LoadedPatch, target_id: str) -> int:
+    if shutil.which("sudo") is None:
+        fail("sudo is required for ptrace permissions")
+    import json
+    # TOML inline table is used as a safe, stdlib-only transport to the root helper.
+    pairs = []
+    for key, value in patch.parameters.items():
+        if isinstance(value, bool):
+            rendered = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            rendered = str(value)
+        else:
+            rendered = json.dumps(str(value))
+        pairs.append(f"{key} = {rendered}")
+    params_toml = "\n".join(pairs)
+    command = ["sudo", sys.executable, str(Path(__file__).resolve()), "--_worker",
+               str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id, params_toml]
+    return subprocess.run(command, text=True).returncode
+
+
+def print_patch_help() -> None:
+    print("""OSURP .patch format (TOML)
+
+Each .patch file has [patch], optional [parameters.*], [[targets]], and
+[[operations]] sections. Targets identify JIT methods using perf-map names.
+Operations support detour, rip-float, rip-int, replace, nop, write, float,
+and fill. See patches/argon-opacity.patch and README.md for examples.
+""")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Load and apply .patch files to osu!lazer JIT code")
+    parser.add_argument("--game", type=Path, help="AppImage path (default: ~/osu/osu.AppImage)")
+    parser.add_argument("--game-dir", type=Path, default=DEFAULT_GAME_DIR)
+    parser.add_argument("--patch-dir", type=Path, default=DEFAULT_PATCH_DIR)
+    parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
+    parser.add_argument("--validate", action="store_true", help="validate and list patch files, without launching osu!")
+    parser.add_argument("--timeout", type=int, default=WAIT_TIMEOUT, help="seconds to wait for JIT targets")
+    args = parser.parse_args()
+
+    overrides: dict[str, str] = {}
+    for item in args.set:
+        if "=" not in item:
+            fail(f"invalid --set {item!r}; expected NAME=VALUE")
+        name, value = item.split("=", 1)
+        overrides[name] = value
+
+    patches = load_patches(args.patch_dir.expanduser(), overrides)
+    if not patches:
+        fail(f"no valid enabled .patch files found in {args.patch_dir}")
+    if args.validate:
+        print(f"Validated {len(patches)} patch file(s). No process launched.")
+        return 0
+
+    all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = []
+    for patch in patches:
+        for target in patch.document["targets"]:
+            all_targets.append((patch, target))
+    pending: dict[tuple[str, str], tuple[LoadedPatch, dict[str, Any]]] = {
+        (patch.patch_id, target["id"]): (patch, target) for patch, target in all_targets
+    }
+
+    appimage = find_appimage(args.game_dir.expanduser(), args.game)
+    env = os.environ.copy()
+    env.update({"DOTNET_PerfMapEnabled": "3", "DOTNET_TieredCompilation": "0", "DOTNET_ReadyToRun": "0"})
+    started_ns = time.time_ns()
+    print(f"[launch] {appimage}")
+    print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} JIT target(s)")
+    app = subprocess.Popen([str(appimage)], cwd=str(appimage.parent), env=env)
+    print(f"[process] AppImage launcher PID {app.pid}")
+    print("[watch] Monitoring JIT perf maps. No manual map reload is required after patching.")
+    print("[watch] JIT targets are patched as soon as their method entries appear. Open a beatmap if a target is only compiled during gameplay.\n")
+
+    failed = False
+    done: set[tuple[str, str]] = set()
+    deadline = time.monotonic() + args.timeout
+    last_notice = 0.0
+    while pending and time.monotonic() < deadline:
+        targets = [(patch.patch_id, target) for patch, target in pending.values()]
+        entries = find_target_entries(app.pid, started_ns, targets)
+        for key, (patch, target) in list(pending.items()):
+            entry = entries.get(f"{patch.patch_id}/{target['id']}")
+            if entry is None:
+                continue
+            pid, address, size, map_path, method_name = entry
+            print(f"[target] {patch.patch_id}/{target['id']}: PID {pid}, 0x{address:x}+0x{size:x}")
+            print(f"         {method_name}")
+            rc = run_privileged_patch(pid, address, size, patch, target["id"])
+            if rc == 0:
+                done.add(key)
+                del pending[key]
+            else:
+                print(f"[failed] {patch.patch_id}/{target['id']} (worker exit {rc}); leaving target pending", file=sys.stderr)
+                failed = True
+                del pending[key]
+        now = time.monotonic()
+        if pending and now - last_notice >= 10:
+            names = ", ".join(f"{patch.patch_id}/{target_id}" for (patch_id, target_id), (patch, target) in pending.items())
+            print(f"[watch] Waiting for: {names}")
+            last_notice = now
+        if app.poll() is not None:
+            print(f"[warning] AppImage launcher exited ({app.returncode}); checking for child game process perf maps")
+        time.sleep(POLL_INTERVAL)
+
+    if pending:
+        print("[timeout] Uncompiled targets:")
+        for (patch_id, target_id), (patch, target) in pending.items():
+            print(f"  {patch_id}/{target_id}")
+        failed = True
+    if done:
+        print(f"[done] Applied {len(done)} target group(s).")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--_worker":
+        try:
+            raise SystemExit(helper_main(sys.argv[1:]))
+        except Exception as exc:
+            print(f"[worker error] {exc}", file=sys.stderr)
+            raise SystemExit(1)
+    raise SystemExit(main())
