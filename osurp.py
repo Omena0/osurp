@@ -2634,10 +2634,9 @@ if __name__ == "__main__":
         try:
             if len(sys.argv) != 7:
                 fail("invalid internal debug-watch arguments")
-            # sudo must start in the caller's session so a TTY-scoped
-            # timestamp from the foreground 'sudo -v' is reusable.
-            if os.getsid(0) != os.getpid():
-                os.setsid()
+            # Keep the sudo-launched watcher in the caller's session.
+            # It has no terminal input and writes diagnostics to its log file;
+            # it does not need a separate session to outlive the parent.
             from osurp_watch import run_watchers
             run_watchers(
                 int(sys.argv[2]), int(sys.argv[3]), sys.argv[4],
