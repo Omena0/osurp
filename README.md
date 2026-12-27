@@ -1,6 +1,6 @@
 # OSURP — Runtime JIT Patcher
 
-OSURP is a declarative, Linux x86-64 runtime patch engine for applications running on **.NET CoreCLR**. It discovers JIT-compiled methods from CoreCLR perf maps and applies target-specific patch files to the running process.
+OSURP is a declarative, Linux x86-64 runtime patch engine for applications running on **.NET 10 CoreCLR**. It discovers JIT-compiled methods from CoreCLR perf maps and applies target-specific patch files to the running process.
 
 The patch engine is application-agnostic: method selectors, pre-JIT declarations, parameters, byte signatures, memory writes, and detours live in TOML patch files. Adding a patch should not require application-specific code in the engine or startup hook.
 
@@ -73,7 +73,7 @@ OSURP authenticates sudo before launch, enables CoreCLR profiling and perf maps,
 To launch a different command for one run:
 
 ```bash
-py osurp.py --launch dotnet MyApplication.dll --cwd ~/apps/my-application
+py osurp.py --cwd ~/apps/my-application --launch 'dotnet MyApplication.dll --mode production'
 ```
 
 To override a patch parameter:
@@ -110,7 +110,7 @@ Detours use register-neutral jump stubs. The trampoline assembly is responsible 
 
 ## Safety and compatibility
 
-- Linux x86-64 and CoreCLR only.
+- Linux x86-64 and .NET 10 CoreCLR only.
 - An uninstrumented process must be launched through OSURP; perf-map and startup-profiler setup cannot be retrofitted after startup.
 - Detour assembly must match the exact JIT code and runtime version being patched.
 - OSURP stops all target threads while writing. It temporarily makes affected code pages writable and non-executable, verifies writes, and restores their prior permissions.
