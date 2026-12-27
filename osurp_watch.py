@@ -250,10 +250,10 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             ring.close()
                             os.close(fd)
                     active_tids.discard(tid)
-                next_scan = now + 0.1
+                next_scan = now + 0.01
             if not active_tids:
                 break
-            for fd, flags in poller.poll(100):
+            for fd, flags in poller.poll(10):
                 metadata = events.get(fd)
                 if metadata is None:
                     continue
