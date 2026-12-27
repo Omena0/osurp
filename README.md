@@ -94,7 +94,7 @@ Patch files are TOML documents in `patches/`. Each patch defines its own:
 - Target dependencies and discovery-only methods.
 - Signature-matched operations.
 
-Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, read/write watchpoints, and absolute or relative native detours. The optional --watch-patches flag automatically watches all ranges modified by patch operations for subsequent reads and writes. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
+Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, read/write watchpoints, and absolute or relative native detours. The optional `--watch-patches` flag automatically installs read, write, and execute watchpoints for modified ranges. Hardware coverage is limited to four debug-register slots per target thread; OSURP reports the exact per-access coverage instead of claiming to monitor ranges that do not fit. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
 
 See [patch format](docs/src/patch-format.md) and [operations](docs/src/operations.md) for the complete schema and examples.
 
