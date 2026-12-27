@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux x86-64.
+- Linux x86-64 with a .NET 10 CoreCLR target.
 - Python 3.11 or newer.
 - .NET 10 SDK for the managed startup hook.
 - GCC or Clang with C++17 support for the native profiler.
@@ -53,7 +53,7 @@ OSURP asks for your sudo password, starts the target with CoreCLR profiler, perf
 
 Override the command for one run:
 
-    py osurp.py --launch dotnet MyApplication.dll --cwd ~/apps/my-application
+    py osurp.py --cwd ~/apps/my-application --launch 'dotnet MyApplication.dll --mode production'
 
 Override parameters:
 
