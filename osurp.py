@@ -815,8 +815,6 @@ def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[st
         for patch_id, target in targets:
             target_id = target["id"]
             key = f"{patch_id}/{target_id}"
-            if key in found:
-                continue
             matches = [entry for entry in entries if target_matches(target, entry[2])]
             matches = [
                 entry for entry in matches
@@ -825,6 +823,12 @@ def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[st
             ]
             matches = list({(address, size, name): (address, size, name) for address, size, name in matches}.values())
             if matches:
+                if key in found:
+                    previous_pid = found[key][0]
+                    raise RuntimeError(
+                        f"target {key!r} was found in multiple CoreCLR processes "
+                        f"(PIDs {previous_pid} and {pid}); OSURP requires one target runtime per launch session"
+                    )
                 selection = target.get("selection", "unique")
                 if selection == "unique" and len(matches) != 1:
                     candidates = ", ".join(
