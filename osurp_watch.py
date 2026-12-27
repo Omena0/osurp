@@ -198,7 +198,6 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         output = Path(entry.get("output") or default_output).expanduser()
         output.parent.mkdir(parents=True, exist_ok=True)
         output.touch(exist_ok=True)
-        os.chmod(output, 0o666)
         key = str(output.resolve())
         if key not in outputs:
             outputs[key] = output.open("a", encoding="utf-8", buffering=1)
