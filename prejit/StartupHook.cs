@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -20,6 +21,7 @@ public static class StartupHook
             {
                 File.Delete(prefix + ".ready");
                 File.Delete(prefix + ".release");
+                File.Delete(prefix + ".types");
             }
             catch (Exception ex)
             {
@@ -41,9 +43,6 @@ public static class StartupHook
         try
         {
             string? assemblyName = assembly.GetName().Name;
-            if (assemblyName == "osu.Framework")
-                PrepareFramework(assembly);
-
             if (assemblyName == "osu.Game.Rulesets.Osu")
             {
                 PrepareOsuRuleset(assembly);
@@ -104,22 +103,6 @@ public static class StartupHook
     private static string markerPrefix() =>
         Path.Combine(Path.GetTempPath(), "osurp-prejit-" + Environment.ProcessId);
 
-    private static void PrepareFramework(Assembly assembly)
-    {
-        Type? drawableType = assembly.GetType(
-            "osu.Framework.Graphics.Drawable",
-            throwOnError: false);
-
-        MethodInfo? alphaGetter = drawableType?.GetProperty(
-            "Alpha",
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetMethod;
-
-        if (alphaGetter != null)
-            Prepare(alphaGetter, "Drawable.get_Alpha");
-        else
-            Log("Drawable.Alpha getter was not found");
-    }
-
     private static void PrepareOsuRuleset(Assembly assembly)
     {
         Type? circleType = assembly.GetType(
@@ -128,6 +111,8 @@ public static class StartupHook
 
         if (circleType != null)
         {
+            WriteCircleRuntimeMetadata(assembly, circleType);
+
             ConstructorInfo? constructor = circleType.GetConstructor(
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 binder: null,
@@ -161,6 +146,70 @@ public static class StartupHook
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         if (transformer != null)
             Prepare(transformer, "OsuArgonSkinTransformer.GetDrawableComponent");
+    }
+
+    private static void WriteCircleRuntimeMetadata(Assembly assembly, Type circleType)
+    {
+        Type? sliderHeadType = assembly.GetType(
+            "osu.Game.Rulesets.Osu.Objects.Drawables.DrawableSliderHead",
+            throwOnError: false);
+
+        if (sliderHeadType == null)
+            throw new InvalidOperationException("DrawableSliderHead type was not found");
+
+        FieldInfo? drawableObjectField = circleType.GetField(
+            "<drawableObject>k__BackingField",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+
+        if (drawableObjectField == null)
+            throw new InvalidOperationException("ArgonMainCirclePiece.drawableObject backing field was not found");
+
+        long drawableObjectOffset = GetFieldOffset(circleType, drawableObjectField);
+        long sliderHeadMethodTable = sliderHeadType.TypeHandle.Value.ToInt64();
+
+        if (drawableObjectOffset <= 0 || drawableObjectOffset > uint.MaxValue)
+            throw new InvalidOperationException($"invalid drawableObject field offset: 0x{drawableObjectOffset:x}");
+
+        if (sliderHeadMethodTable <= 0)
+            throw new InvalidOperationException("invalid DrawableSliderHead MethodTable pointer");
+
+        string path = markerPrefix() + ".types";
+        string temporaryPath = path + ".tmp";
+        File.WriteAllText(
+            temporaryPath,
+            $"drawable_object_offset=0x{drawableObjectOffset:x}\n" +
+            $"slider_head_method_table=0x{sliderHeadMethodTable:x}\n");
+        File.Move(temporaryPath, path, overwrite: true);
+
+        Log(
+            $"runtime type metadata: drawableObject offset=0x{drawableObjectOffset:x}; " +
+            $"DrawableSliderHead MethodTable=0x{sliderHeadMethodTable:x}");
+    }
+
+    private static long GetFieldOffset(Type declaringType, FieldInfo field)
+    {
+        // Obtain the CLR's real instance-field offset instead of assuming object layout.
+        // The dynamic method only takes the address of the field and subtracts the object base.
+        var getter = new DynamicMethod(
+            "OSURP_GetInstanceFieldOffset",
+            typeof(IntPtr),
+            new[] { typeof(object) },
+            typeof(StartupHook).Module,
+            skipVisibility: true);
+
+        ILGenerator il = getter.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Castclass, declaringType);
+        il.Emit(OpCodes.Ldflda, field);
+        il.Emit(OpCodes.Conv_I);
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Conv_I);
+        il.Emit(OpCodes.Sub);
+        il.Emit(OpCodes.Ret);
+
+        var getOffset = (Func<object, IntPtr>)getter.CreateDelegate(typeof(Func<object, IntPtr>));
+        object sample = RuntimeHelpers.GetUninitializedObject(declaringType);
+        return getOffset(sample).ToInt64();
     }
 
     private static void Prepare(MethodBase method, string label)
