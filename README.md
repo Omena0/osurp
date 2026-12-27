@@ -13,7 +13,7 @@ Requirements:
 
 - Linux x86_64
 - Python 3.11+
-- .NET 10 SDK (used once to build the managed startup hook and probe)
+- .NET 10 SDK (used once to build the managed startup hook)
 - Clang or GCC with C++17 support (used to build the native CoreCLR profiler)
 - Internet access for the first native-profiler build (to fetch pinned Microsoft profiling headers)
 - GNU binutils (`as` and `objcopy`) for patch files containing assembly
