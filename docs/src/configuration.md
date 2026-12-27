@@ -49,7 +49,7 @@ enabled turns the whole patch on or off. Other keys must match declared patch pa
 | --cwd PATH | Set the working directory for the launch command. |
 | --patch-dir PATH | Override the patch directory. |
 | --set PATCH.PARAM=VALUE | Override a patch parameter; repeat as needed. |
-| --validate | Validate config and enabled patches without launching or attaching. |
+| --validate | Validate config and enabled patches without launching or attaching. |\n| --debug | Watch every memory range modified by patch operations and log write events to osurp-debug.jsonl beside osurp.py. |
 | --timeout SECONDS | Override target-discovery timeout. |
 | --poll-interval SECONDS | Override perf-map scan interval. |
 | --startup-gate-timeout SECONDS | Override startup-gate grace period. |
