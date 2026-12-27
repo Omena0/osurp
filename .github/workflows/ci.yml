@@ -19,25 +19,18 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Assemble Argon trampoline
+      - name: Validate constructor inspection target
         run: |
           python - <<'PY'
           import tomllib
-          import osurp
           from pathlib import Path
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
-          operation = next(op for op in patch['operations'] if op['kind'] == 'detour')
-          parameters = {
-              'circle_alpha': 0.5,
-              'slider_head_alpha': 0.4,
-              '_target_drawable_alpha_getter': 0x123456789ABC,
-          }
-          code = osurp.assemble_x64(operation['asm'], parameters)
-          assert code, 'assembled trampoline was empty'
-          assert code.endswith(bytes.fromhex('c5 fa 11 5d 9c')), (
-              'trampoline must restore the original vmovss store to [rbp-0x64]'
-          )
-          print(f'assembled {len(code)} bytes; original stack-local store verified')
+          target = next(t for t in patch['targets'] if t['id'] == 'circle-piece-constructor')
+          assert '::.ctor(bool)' in target['method_contains']
+          operation = next(op for op in patch['operations'] if op['id'] == 'inspect-circle-piece-constructor')
+          assert operation['kind'] == 'dump'
+          assert operation['target'] == target['id']
+          print('ArgonMainCirclePiece(bool) is preselected for read-only native inspection')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
