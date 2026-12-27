@@ -2452,7 +2452,10 @@ def main() -> int:
         pids = sorted({entry["pid"] for entry in entries})
         if pids:
             debug_output = Path(__file__).resolve().with_name("osurp-debug.jsonl")
-            debug_output.touch(exist_ok=True)
+            if args.debug:
+                debug_output.write_text("", encoding="utf-8")
+            else:
+                debug_output.touch(exist_ok=True)
             os.chmod(debug_output, 0o666)
             for watched_pid in pids:
                 identity = next(
