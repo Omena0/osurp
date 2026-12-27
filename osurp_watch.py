@@ -222,12 +222,20 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
     active_tids: set[int] = set()
     startup_logged = False
 
+    def status(access: str, **details: Any) -> None:
+        payload = {"timestamp_ns": time.time_ns(), "access": access, "pid": pid, **details}
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\\n"
+        for stream in outputs.values():
+            stream.write(line)
+            stream.flush()
+
     def emit(entry: dict[str, Any], payload: dict[str, Any]) -> None:
         selected = {field: payload[field] for field in entry["fields"] if field in payload}
         output = Path(entry.get("output") or default_output).expanduser()
         outputs[str(output.resolve())].write(json.dumps(selected, separators=(",", ":"), allow_nan=False) + "\n")
 
     try:
+        status("watcher_starting", watch_ranges=len(entries), hardware_slots=len(chunks))
         print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(chunks)}/4 hardware slots")
         next_scan = 0.0
         while True:
@@ -245,7 +253,13 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             events[fd] = (tid, address, length, ring)
                             poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
                         active_tids.add(tid)
-                    except Exception:
+                    except Exception as exc:
+                        status(
+                            "watcher_thread_error",
+                            tid=tid,
+                            installed_events=len(opened),
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
                         for fd, ring in opened:
                             try:
                                 poller.unregister(fd)
@@ -268,18 +282,16 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                     active_tids.discard(tid)
                 next_scan = now + 0.01
             if not active_tids:
+                status("watcher_no_threads", watch_ranges=len(entries))
                 break
             if not startup_logged:
-                status = {
-                    "timestamp_ns": time.time_ns(),
-                    "access": "watcher_started",
-                    "pid": pid,
-                    "threads": len(active_tids),
-                    "watch_ranges": len(entries),
-                    "hardware_slots_per_thread": len(chunks),
-                }
-                for stream in outputs.values():
-                    stream.write(json.dumps(status, separators=(",", ":")) + "\\n")
+                status(
+                    "watcher_started",
+                    threads=len(active_tids),
+                    watch_ranges=len(entries),
+                    hardware_slots_per_thread=len(chunks),
+                    perf_events=len(events),
+                )
                 startup_logged = True
             for fd, flags in poller.poll(10):
                 metadata = events.get(fd)
@@ -287,6 +299,14 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                     continue
                 tid, watch_address, watch_size, ring = metadata
                 if flags & (select.POLLHUP | select.POLLERR):
+                    status(
+                        "watcher_event_error",
+                        tid=tid,
+                        watch_address=f"0x{watch_address:x}",
+                        watch_size=watch_size,
+                        poll_flags=flags,
+                        error="perf event descriptor reported POLLHUP/POLLERR",
+                    )
                     try:
                         poller.unregister(fd)
                     except Exception:
@@ -370,7 +390,11 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                         }
                         emit(entry, payload)
                         counts[entry["id"]] += 1
+            if not events:
+                status("watcher_no_active_events", threads=len(active_tids))
+                break
             if all(entry["max_events"] > 0 and counts[entry["id"]] >= entry["max_events"] for entry in entries):
+                status("watcher_event_limit_reached", counts=counts)
                 break
     finally:
         for fd, (_tid, _address, _length, ring) in list(events.items()):
