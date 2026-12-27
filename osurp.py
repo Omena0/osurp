@@ -1053,23 +1053,81 @@ class PlannedWrite:
     label: str
 
 
+
+@functools.lru_cache(maxsize=32)
+def x64_instruction_boundaries(code: bytes) -> frozenset[int]:
+    """Decode a method with GNU objdump and return every instruction boundary."""
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        raise RuntimeError("GNU objdump is required to validate detour instruction boundaries")
+
+    with tempfile.TemporaryDirectory(prefix="osurp-disasm-") as directory:
+        binary = Path(directory) / "method.bin"
+        binary.write_bytes(code)
+        result = subprocess.run(
+            [
+                objdump, "-D", "-b", "binary", "-m", "i386:x86-64",
+                "-Mintel", "--insn-width=16", str(binary),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    boundaries = {0}
+    address_pattern = re.compile(r"^\\s*([0-9a-fA-F]+):\\s+(.+)$")
+    for line in result.stdout.splitlines():
+        match = address_pattern.match(line)
+        if match is None:
+            continue
+        address = int(match.group(1), 16)
+        byte_count = 0
+        for token in match.group(2).split():
+            if len(token) != 2 or not re.fullmatch(r"[0-9a-fA-F]{2}", token):
+                break
+            byte_count += 1
+        if byte_count:
+            boundaries.add(address)
+            boundaries.add(address + byte_count)
+
+    if len(boundaries) <= 1:
+        raise RuntimeError("objdump could not decode the target method")
+    return frozenset(boundaries)
+
+
+def require_method_range(offset: int, length: int, method_size: int, label: str) -> None:
+    if offset < 0 or length <= 0 or offset + length > method_size:
+        raise ValueError(
+            f"{label}: range 0x{offset:x}+0x{length:x} is outside method size 0x{method_size:x}"
+        )
+
+
+def require_instruction_span(code: bytes, offset: int, length: int, label: str) -> None:
+    boundaries = x64_instruction_boundaries(code)
+    end = offset + length
+    if offset not in boundaries or end not in boundaries:
+        raise ValueError(
+            f"{label}: overwrite 0x{offset:x}+0x{length:x} does not cover complete x86-64 instructions"
+        )
+
+
 def build_writes_for_target(
     pid: int, tid: int, syscall_address: int, target_address: int, target_size: int,
     target_ops: list[dict[str, Any]], parameters: dict[str, Any],
     allocations: list[tuple[int, int]],
 ) -> list[PlannedWrite]:
-    code = read_remote(get_libc(), tid, target_address, target_size)
+    libc = get_libc()
+    code = read_remote(libc, tid, target_address, target_size)
     writes: list[PlannedWrite] = []
+
     for op in target_ops:
         op_id = op.get("id", "<unnamed>")
         kind = op.get("kind")
-        if kind not in {"detour", "relative-detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill", "dump"}:
-            raise ValueError(f"operation {op_id}: unsupported kind {kind!r}")
-        pattern_text = op.get("pattern")
-        matches: list[int] = []
         pattern = mask = b""
-        if pattern_text:
-            pattern, mask = parse_pattern(pattern_text)
+        matches: list[int] = []
+
+        if "pattern" in op:
+            pattern, mask = parse_pattern(op["pattern"])
             matches = find_pattern(code, pattern, mask)
             expected_count = int(op.get("matches", 1))
             if len(matches) != expected_count:
@@ -1079,115 +1137,177 @@ def build_writes_for_target(
                     if "already_pattern_offset" in op:
                         expected_offset = int(op["already_pattern_offset"])
                         already_hits = [hit for hit in already_hits if hit == expected_offset]
-                    if len(already_hits) == 1:
+                    if len(already_hits) == expected_count:
                         print(f"[already] operation {op_id}: detour is already installed")
                         continue
-                raise RuntimeError(f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}")
+                raise RuntimeError(
+                    f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}"
+                )
+
         if kind == "dump":
             offset = int(op.get("offset", 0))
             length = int(op.get("length", target_size - offset))
-            if offset < 0 or length <= 0 or offset + length > target_size:
-                raise ValueError(
-                    f"operation {op_id}: dump range 0x{offset:x}+0x{length:x} "
-                    f"is outside target size 0x{target_size:x}"
-                )
+            require_method_range(offset, length, target_size, f"operation {op_id}")
             safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", op_id)
-            dump_path = Path(tempfile.gettempdir()) / f"osurp-dump-{pid}-{safe_id}.bin"
-            dump_path.write_bytes(code[offset:offset + length])
-            os.chmod(dump_path, 0o644)
+            descriptor, filename = tempfile.mkstemp(
+                prefix=f"osurp-dump-{pid}-{safe_id}-", suffix=".bin"
+            )
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(code[offset:offset + length])
+            os.chmod(filename, 0o644)
             print(
                 f"[dump] PID {pid}: {target_address + offset:#x}+0x{length:x} "
-                f"-> {dump_path}"
+                f"-> {filename}"
             )
-        elif kind == "detour":
-            offset = matches[0]
+            continue
+
+        if kind in {"detour", "relative-detour"}:
             overwrite = int(op["overwrite"])
-            jump_size = len(absolute_jump(0))
-            if overwrite < jump_size or overwrite > target_size - offset:
+            if len(pattern) < overwrite:
                 raise ValueError(
-                    f"operation {op_id}: detour overwrite must be >={jump_size} and inside target method"
+                    f"operation {op_id}: signature must cover all {overwrite} overwritten bytes"
+                )
+            jump_size = len(absolute_jump(0)) if kind == "detour" else 5
+            if overwrite < jump_size:
+                raise ValueError(
+                    f"operation {op_id}: overwrite must be at least {jump_size} bytes"
                 )
             asm_code = assemble_x64(op["asm"], parameters)
-            resume = target_address + offset + overwrite
-            trampoline_code = asm_code + absolute_jump(resume)
-            trampoline, size = allocate_trampoline(get_libc(), tid, syscall_address, pid, trampoline_code)
-            allocations.append((trampoline, size))
-            jump = absolute_jump(trampoline)
-            patch = jump + b"\x90" * (overwrite - len(jump))
-            address = target_address + offset
-            original = code[offset:offset + overwrite]
-            writes.append(PlannedWrite(address, patch, original, op_id))
-        elif kind == "relative-detour":
-            offset = matches[0]
-            overwrite = int(op["overwrite"])
-            jump_size = 5
-            if overwrite < jump_size or overwrite > target_size - offset:
-                raise ValueError(
-                    f"operation {op_id}: relative-detour overwrite must be >={jump_size} and inside target method"
-                )
-            address = target_address + offset
-            resume = address + overwrite
-            asm_code = assemble_x64(op["asm"], parameters)
-            trampoline, size = allocate_relative_trampoline(
-                get_libc(), tid, syscall_address, pid, asm_code, address, resume
-            )
-            allocations.append((trampoline, size))
-            jump = relative_jump(address, trampoline)
-            patch = jump + b"\x90" * (overwrite - len(jump))
-            original = code[offset:offset + overwrite]
-            writes.append(PlannedWrite(address, patch, original, op_id))
-        elif kind in {"rip-float", "rip-int"}:
-            offset = matches[0]
-            disp_offset = int(op.get("displacement_offset", 4))
+            if not asm_code:
+                raise ValueError(f"operation {op_id}: detour assembly cannot be empty")
+
+            for offset in matches:
+                require_method_range(offset, overwrite, target_size, f"operation {op_id}")
+                require_instruction_span(code, offset, overwrite, f"operation {op_id}")
+                address = target_address + offset
+                resume = address + overwrite
+
+                if kind == "detour":
+                    trampoline_code = asm_code + absolute_jump(resume)
+                    trampoline, size = allocate_trampoline(
+                        libc, tid, syscall_address, pid, trampoline_code
+                    )
+                    jump = absolute_jump(trampoline)
+                else:
+                    trampoline, size = allocate_relative_trampoline(
+                        libc, tid, syscall_address, pid, asm_code, address, resume
+                    )
+                    jump = relative_jump(address, trampoline)
+
+                allocations.append((trampoline, size))
+                patch = jump + b"\\x90" * (overwrite - len(jump))
+                original = code[offset:offset + overwrite]
+                writes.append(PlannedWrite(address, patch, original, op_id))
+            continue
+
+        if kind in {"rip-float", "rip-int"}:
+            displacement_offset = int(op.get("displacement_offset", 4))
             instruction_size = int(op.get("instruction_size", 8))
-            disp = int.from_bytes(code[offset + disp_offset:offset + disp_offset + 4], "little", signed=True)
-            destination = target_address + offset + instruction_size + disp
+            if displacement_offset < 0 or displacement_offset + 4 > len(pattern):
+                raise ValueError(f"operation {op_id}: displacement is outside its signature")
+            if instruction_size < displacement_offset + 4:
+                raise ValueError(f"operation {op_id}: instruction_size does not include the displacement")
+
+            value_ref = op["value"]
+            is_parameter = isinstance(value_ref, str) and value_ref in parameters
             if kind == "rip-float":
-                value_ref = op.get("value")
-                value = parameters[value_ref] if isinstance(value_ref, str) and value_ref in parameters else float(value_ref)
-                data = struct.pack("<f", float(value))
+                value = float(parameters[value_ref] if is_parameter else value_ref)
+                try:
+                    data = struct.pack("<f", value)
+                except (OverflowError, struct.error) as exc:
+                    raise ValueError(f"operation {op_id}: value is outside float32 range") from exc
             else:
-                value_ref = op.get("value")
-                value = parameters[value_ref] if isinstance(value_ref, str) and value_ref in parameters else int(value_ref)
+                value = parameters[value_ref] if is_parameter else (
+                    int(value_ref, 0) if isinstance(value_ref, str) else int(value_ref)
+                )
                 width = int(op.get("width", 4))
+                if width not in {1, 2, 4, 8}:
+                    raise ValueError(f"operation {op_id}: rip-int width must be 1, 2, 4, or 8")
                 data = int(value).to_bytes(width, "little", signed=bool(op.get("signed", False)))
-            old = read_remote(get_libc(), tid, destination, len(data))
+
             expected_values = op.get("expect")
+            allowed: list[bytes] | None = None
             if expected_values is not None:
-                allowed = []
-                for expected in expected_values:
-                    if kind == "rip-float":
-                        allowed.append(struct.pack("<f", float(expected)))
-                    else:
-                        allowed.append(int(expected).to_bytes(len(data), "little", signed=bool(op.get("signed", False))))
-                if old not in allowed and old != data:
-                    raise RuntimeError(f"operation {op_id}: referenced data was unexpected: {old.hex(' ')}")
-            writes.append(PlannedWrite(destination, data, old, op_id))
-        elif kind == "replace":
-            offset = matches[0]
+                if kind == "rip-float":
+                    allowed = [struct.pack("<f", float(item)) for item in expected_values]
+                else:
+                    allowed = [
+                        int(item).to_bytes(len(data), "little", signed=bool(op.get("signed", False)))
+                        for item in expected_values
+                    ]
+
+            for offset in matches:
+                displacement = int.from_bytes(
+                    code[offset + displacement_offset:offset + displacement_offset + 4],
+                    "little",
+                    signed=True,
+                )
+                destination = target_address + offset + instruction_size + displacement
+                old = read_remote(libc, tid, destination, len(data))
+                if allowed is not None and old not in allowed and old != data:
+                    raise RuntimeError(
+                        f"operation {op_id}: referenced data was unexpected: {old.hex(' ')}"
+                    )
+                writes.append(PlannedWrite(destination, data, old, op_id))
+            continue
+
+        if kind == "replace":
             data = parse_hex_template(op["bytes"], parameters)
             if len(data) != len(pattern):
-                raise ValueError(f"operation {op_id}: replacement must be same length as signature")
-            writes.append(PlannedWrite(target_address + offset, data, code[offset:offset + len(data)], op_id))
-        elif kind == "nop":
-            offset = matches[0]
+                raise ValueError(f"operation {op_id}: replacement must be the same length as its signature")
+            for offset in matches:
+                require_method_range(offset, len(data), target_size, f"operation {op_id}")
+                writes.append(
+                    PlannedWrite(
+                        target_address + offset, data,
+                        code[offset:offset + len(data)], op_id,
+                    )
+                )
+            continue
+
+        if kind == "nop":
             length = int(op.get("length", len(pattern)))
-            writes.append(PlannedWrite(target_address + offset, b"\x90" * length, code[offset:offset + length], op_id))
-        elif kind in {"write", "float", "fill"}:
-            offset = int(op.get("offset", 0))
-            address = target_address + offset
+            for offset in matches:
+                require_method_range(offset, length, target_size, f"operation {op_id}")
+                require_instruction_span(code, offset, length, f"operation {op_id}")
+                writes.append(
+                    PlannedWrite(
+                        target_address + offset, b"\\x90" * length,
+                        code[offset:offset + length], op_id,
+                    )
+                )
+            continue
+
+        if kind in {"write", "float", "fill"}:
+            offset = int(op["offset"])
             if kind == "write":
                 data = parse_hex_template(op["bytes"], parameters)
             elif kind == "float":
                 value_ref = op["value"]
-                value = parameters[value_ref] if isinstance(value_ref, str) else float(value_ref)
-                data = struct.pack("<f", float(value))
+                value = parameters[value_ref] if isinstance(value_ref, str) and value_ref in parameters else value_ref
+                try:
+                    data = struct.pack("<f", float(value))
+                except (OverflowError, struct.error) as exc:
+                    raise ValueError(f"operation {op_id}: value is outside float32 range") from exc
             else:
-                data = bytes([int(op.get("byte", 0x90)) & 0xff]) * int(op["length"])
-            old = read_remote(get_libc(), tid, address, len(data))
+                length = int(op["length"])
+                byte = int(op.get("byte", 0x90))
+                if not 0 <= byte <= 0xFF:
+                    raise ValueError(f"operation {op_id}: fill byte must be between 0 and 255")
+                if length <= 0:
+                    raise ValueError(f"operation {op_id}: fill length must be positive")
+                data = bytes([byte]) * length
+
+            require_method_range(offset, len(data), target_size, f"operation {op_id}")
+            address = target_address + offset
+            old = read_remote(libc, tid, address, len(data))
             if "expect_bytes" in op and old != bytes.fromhex(op["expect_bytes"]):
                 raise RuntimeError(f"operation {op_id}: offset bytes did not match expect_bytes")
             writes.append(PlannedWrite(address, data, old, op_id))
+            continue
+
+        raise ValueError(f"operation {op_id}: unsupported operation kind {kind!r}")
+
     return writes
 
 
