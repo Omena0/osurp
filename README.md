@@ -73,18 +73,16 @@ py osurp.py --validate
   memory, before it is JIT-compiled. This makes the normal
   `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
 - The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
-  `OsuArgonSkinTransformer.GetDrawableComponent`, the
-  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback, and
-  `Drawable.get_Alpha`.
+  `OsuArgonSkinTransformer.GetDrawableComponent`, and the
+  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback.
 - Normal hit circles and slider heads share the same Argon drawable and
-  accent-colour callback. The constructor's boolean is not retained as a bool
-  field; it is reflected in the initial `outerFill.Alpha` value (1 for normal
-  circles, 0 for slider heads). The current diagnostic patch dumps the Alpha
-  getter so the per-instance discriminator can be read using its verified
-  runtime field offset.
+  accent-colour callback. The hook obtains the actual CLR instance-field offset
+  of `ArgonMainCirclePiece.drawableObject` and the runtime MethodTable for
+  `DrawableSliderHead`; OSURP compares the associated hit object's MethodTable
+  at callback time. This is stable across hit animations and repeated colour
+  changes, unlike testing the animated alpha of a visual child.
 - Circle and slider-head combo alpha are separate settings:
-  `circle_combo_alpha` and `slider_head_combo_alpha`. They will be selected
-  independently from the per-instance discriminator. White border and number
+  `circle_combo_alpha` and `slider_head_combo_alpha`. White border and number
   are not assigned by the shared accent-colour callback and remain opaque.
 
 The native profiler's diagnostics are written to
@@ -114,6 +112,7 @@ contains:
 | `rip-float` | Patch a RIP-relative float constant |
 | `rip-int` | Patch a RIP-relative integer constant |
 | `detour` | Redirect execution to an assembled trampoline |
+| `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
 Assembly blocks support typed parameter substitution. Absolute detours use
