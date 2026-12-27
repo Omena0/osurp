@@ -19,39 +19,23 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Verify constructor alpha patch and register-neutral jumps
+      - name: Verify Argon colour callback inspection target
         run: |
           python - <<'PY'
           import tomllib
           from pathlib import Path
-          import osurp
 
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
-          target = next(t for t in patch['targets'] if t['id'] == 'circle-piece-constructor')
-          assert '::.ctor(bool)' in target['method_contains']
+          target = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
+          assert '<LoadComplete>b__23_1' in target['method_contains']
+          operation = next(op for op in patch['operations'] if op['id'] == 'inspect-circle-colour-callback')
+          assert operation['kind'] == 'dump'
+          assert operation['target'] == target['id']
 
-          operation = next(op for op in patch['operations'] if op['id'] == 'circle-and-slider-head-alpha')
-          signature, _ = osurp.parse_pattern(operation['pattern'])
-          assert len(signature) == operation['overwrite'] == 19
-          assert operation['already_pattern'] == 'FF 25 00 00 00 00 ?? ?? ?? ?? ?? ?? ?? ??'
-          assert operation['kind'] == 'detour'
-          assert 'test r15b, r15b' in operation['asm']
-          assert 'slider_head_alpha:f32bits' in operation['asm']
-          assert 'circle_alpha:f32bits' in operation['asm']
-
-          parameters = {'circle_alpha': 0.3, 'slider_head_alpha': 0.1}
-          assembled = osurp.assemble_x64(operation['asm'], parameters)
-          expected = bytes.fromhex(
-              '45 84 ff 75 0a '
-              'f3 0f 10 05 0c 00 00 00 eb 12 '
-              'f3 0f 10 05 06 00 00 00 eb 08 '
-              'cd cc cc 3d 9a 99 99 3e'
-          )
-          assert assembled == expected, assembled.hex(' ')
-          assert osurp.absolute_jump(0x1122334455667788) == bytes.fromhex(
-              'ff 25 00 00 00 00 88 77 66 55 44 33 22 11'
-          )
-          print('Constructor alpha stub touches no GPR/stack; both jumps are register-neutral.')
+          hook = Path('prejit/StartupHook.cs').read_text()
+          assert '"<LoadComplete>b__23_1"' in hook
+          assert 'ArgonMainCirclePiece.<LoadComplete>b__23_1' in hook
+          print('The shared Argon accent-colour callback is pre-JITed and inspected read-only.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
