@@ -28,8 +28,8 @@ jobs:
 
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
           parameters = patch['parameters']
-          assert 'circle_combo_alpha' in parameters
-          assert 'slider_ball_combo_alpha' in parameters
+          assert 'circle_alpha' in parameters
+          assert 'slider_ball_alpha' in parameters
           assert 'slider_head_combo_alpha' not in parameters
 
           circle = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
@@ -37,13 +37,13 @@ jobs:
           assert 'ArgonMainCirclePiece' in circle['method_contains']
           assert 'ArgonSliderBall' in ball['method_contains']
 
-          circle_op = next(op for op in patch['operations'] if op['id'] == 'circle-combo-alpha')
+          circle_op = next(op for op in patch['operations'] if op['id'] == 'circle-alpha')
           assert circle_op['kind'] == 'relative-detour'
           assert circle_op['pattern'] == 'C5 FA 10 5D 2C'
           assert circle_op['overwrite'] == 5
           assembled = osurp.assemble_x64(
               circle_op['asm'],
-              {'circle_combo_alpha': 0.15},
+              {'circle_alpha': 0.15},
           )
           assert assembled.startswith(bytes.fromhex('C5 FA 10 5D 2C'))
           assert len(assembled) < 4096
