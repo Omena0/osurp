@@ -94,7 +94,7 @@ Patch files are TOML documents in `patches/`. Each patch defines its own:
 - Target dependencies and discovery-only methods.
 - Signature-matched operations.
 
-Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, and absolute or relative native detours. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
+Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, write watchpoints, and absolute or relative native detours. The optional --debug flag automatically watches all ranges modified by patch operations. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
 
 See [patch format](docs/src/patch-format.md) and [operations](docs/src/operations.md) for the complete schema and examples.
 
