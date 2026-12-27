@@ -118,6 +118,14 @@ public static class StartupHook
                 Prepare(constructor, "ArgonMainCirclePiece::.ctor(bool)");
             else
                 Log("ArgonMainCirclePiece(bool) constructor was not found");
+
+            MethodInfo? colourCallback = circleType.GetMethod(
+                "<LoadComplete>b__23_1",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (colourCallback != null)
+                Prepare(colourCallback, "ArgonMainCirclePiece.<LoadComplete>b__23_1");
+            else
+                Log("ArgonMainCirclePiece accent-colour callback was not found");
         }
         else
         {
