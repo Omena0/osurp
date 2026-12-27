@@ -5,7 +5,7 @@
 | Path | Purpose |
 |---|---|
 | runtime_patcher/ | Reusable patch engine, generic CLI, Linux watcher, and privileged worker entry point. |
-| osurp.py | OSURP-specific CLI entry point and default configuration selection. |
+| osurp/ | OSURP-specific configuration, launch workflow, and CLI. |
 | osurp_watch.py | Compatibility import for the watcher module. |
 | patches/*.patch | Declarative target-specific patch definitions. |
 | osurp.toml | Local launch/configuration example and patch parameter values. |
@@ -21,7 +21,7 @@
 
 The engine must remain target-agnostic:
 
-- Do not add target assembly names, class names, methods, rendering logic, or application-specific byte signatures to osurp.py.
+- Do not add target assembly names, class names, methods, rendering logic, or application-specific byte signatures to the generic runtime_patcher package.
 - Put JIT method selectors, pre-JIT reflection entries, byte signatures, parameters, and operations in .patch files.
 - Keep the startup hook generic. Its input is the JSON pre-JIT plan generated from enabled patches.
 - Keep runtime bootstrap requirements in the CoreCLR profiler; do not make it aware of individual patches.
@@ -32,14 +32,14 @@ A new target-specific patch should normally require only a new patches/name.patc
 
 Run the OSURP-specific CLI:
 
-    py osurp.py --validate
+    py -m osurp --validate
 
 Install the package from the repository with `python -m pip install -e .`. The generic CLI takes a PID and explicit patch file/directory arguments:
 
     runtime-patcher 1234 ./fix.patch ./patch-collection/
     runtime-patcher 1234 --validate ./fix.patch
 
-It does not read config files or discover patches from an implicit directory. OSURP's `osurp` command retains its config-driven workflow.
+It does not read config files or discover patches from an implicit directory. The `osurp` package and console command retain the config-driven workflow.
 
 CI runs generic engine tests covering strict patch-schema validation (including integer bounds, RIP-relative expectation encodings, and expected-byte guards), non-empty pre-JIT plan generation, launch-command resolution, executable mapping checks, x86-64 instruction-boundary validation, assembler relocation rejection, ptrace attach/detach cleanup, queued signal redelivery, remote syscalls, and W^X memory-protection transitions. The suite includes a live child-process integration test for ptrace and remote memory operations. CI also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 
