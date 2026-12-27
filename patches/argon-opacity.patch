@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.2.1"
+version = "1.2.2"
 format = 1
 enabled = true
 author = "Omena0"
@@ -163,7 +163,8 @@ asm = """
     pop rax
 
 .Lselected_alpha:
-    vmovss DWORD PTR [rbp-0x190], xmm3
+    # Reproduce the original store to the local at [rbp-0x64] (disp8 0x9c).
+    vmovss DWORD PTR [rbp-0x64], xmm3
 """
 
 [[operations]]
