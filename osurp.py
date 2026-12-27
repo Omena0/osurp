@@ -2591,9 +2591,11 @@ def main() -> int:
                         if auth.returncode != 0:
                             raise RuntimeError("sudo authentication failed; memory watcher was not started")
                     with watcher_log.open("a", encoding="utf-8") as error_stream:
+                        # Keep the caller's session/controlling TTY until sudo
+                        # has authenticated. The watcher detaches itself after exec.
                         watcher = subprocess.Popen(
                             command, stdin=subprocess.DEVNULL, stdout=error_stream,
-                            stderr=error_stream, start_new_session=True,
+                            stderr=error_stream,
                         )
                 except (OSError, RuntimeError) as exc:
                     with debug_output.open("a", encoding="utf-8") as stream:
@@ -2632,6 +2634,10 @@ if __name__ == "__main__":
         try:
             if len(sys.argv) != 7:
                 fail("invalid internal debug-watch arguments")
+            # sudo must start in the caller's session so a TTY-scoped
+            # timestamp from the foreground 'sudo -v' is reusable.
+            if os.getsid(0) != os.getpid():
+                os.setsid()
             from osurp_watch import run_watchers
             run_watchers(
                 int(sys.argv[2]), int(sys.argv[3]), sys.argv[4],
