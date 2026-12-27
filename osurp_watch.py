@@ -22,7 +22,6 @@ from typing import Any
 PERF_TYPE_BREAKPOINT = 5
 HW_BREAKPOINT_R = 1
 HW_BREAKPOINT_W = 2
-HW_BREAKPOINT_RW = HW_BREAKPOINT_R | HW_BREAKPOINT_W
 HW_BREAKPOINT_X = 4
 ACCESS_TYPES = (("read", HW_BREAKPOINT_R), ("write", HW_BREAKPOINT_W), ("execute", HW_BREAKPOINT_X))
 PERF_EVENT_IOC_ENABLE = 0x2400
@@ -88,24 +87,13 @@ def _tids(pid: int) -> set[int]:
         return set()
 
 
-def _chunks(start: int, length: int) -> list[tuple[int, int]]:
-    chunks = []
-    cursor, remaining = start, length
-    while remaining:
-        size = next(n for n in (8, 4, 2, 1) if n <= remaining and cursor % n == 0)
-        chunks.append((cursor, size))
-        cursor += size
-        remaining -= size
-    return chunks
-
-
 def _open_event(tid: int, address: int, length: int, access: str) -> tuple[int, mmap.mmap]:
     attr = PerfEventAttr()
     attr.type = PERF_TYPE_BREAKPOINT
     attr.size = ctypes.sizeof(PerfEventAttr)
     attr.sample_period = 1
     attr.sample_type = SAMPLE_TYPE
-    attr.flags = (1 << 0) | (1 << 6)  # disabled, exclude hypervisor; include user- and kernel-mode data accesses
+    attr.flags = (1 << 0) | (1 << 6)  # disabled, exclude hypervisor; include user- and kernel-mode accesses
     attr.wakeup_events = 1
     attr.bp_type = dict(ACCESS_TYPES)[access]
     attr.config1 = address
