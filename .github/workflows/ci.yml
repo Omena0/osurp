@@ -19,23 +19,42 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Verify Argon colour callback inspection target
+      - name: Verify combo-colour alpha patch
         run: |
           python - <<'PY'
           import tomllib
           from pathlib import Path
+          import osurp
 
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
           target = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
           assert '<LoadComplete>b__23_1' in target['method_contains']
-          operation = next(op for op in patch['operations'] if op['id'] == 'inspect-circle-colour-callback')
-          assert operation['kind'] == 'dump'
-          assert operation['target'] == target['id']
 
-          hook = Path('prejit/StartupHook.cs').read_text()
-          assert '"<LoadComplete>b__23_1"' in hook
-          assert 'ArgonMainCirclePiece.<LoadComplete>b__23_1' in hook
-          print('The shared Argon accent-colour callback is pre-JITed and inspected read-only.')
+          operation = next(op for op in patch['operations'] if op['id'] == 'scale-combo-colour-alpha')
+          signature, _ = osurp.parse_pattern(operation['pattern'])
+          assert signature == bytes.fromhex('c5 fa 10 5d 2c')
+          assert operation['kind'] == 'relative-detour'
+          assert operation['overwrite'] == len(signature) == 5
+          assert operation['already_pattern_offset'] == 0x5b
+
+          assembled = osurp.assemble_x64(operation['asm'], {'combo_alpha': 0.15})
+          expected = bytes.fromhex(
+              'c5 fa 10 5d 2c '
+              'c5 e2 59 1d 02 00 00 00 '
+              'eb 04 9a 99 19 3e'
+          )
+          assert assembled == expected, assembled.hex(' ')
+          assert osurp.relative_jump(0x1000, 0x1100) == bytes.fromhex('e9 fb 00 00 00')
+          assert osurp.absolute_jump(0x1122334455667788) == bytes.fromhex(
+              'ff 25 00 00 00 00 88 77 66 55 44 33 22 11'
+          )
+          try:
+              osurp.relative_jump(0x1000, 0x9000000000)
+          except ValueError:
+              pass
+          else:
+              raise AssertionError('out-of-range rel32 jump was accepted')
+          print('The callback alpha stub scales only xmm3; entry/resume jumps are register-neutral.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
