@@ -1630,9 +1630,6 @@ def apply_target_patch(
 
     libc = get_libc()
     tids = attach_all_threads(libc, pid)
-    # Recheck after ptrace attachment to close the PID-reuse window between
-    # the worker's initial identity check and the actual memory transaction.
-    verify_process_identity(pid, expected_start_time, expected_session)
     allocations: list[tuple[int, int]] = []
     changed_pages: list[tuple[int, int]] = []
     applied: list[PlannedWrite] = []
@@ -1641,6 +1638,9 @@ def apply_target_patch(
     rollback_incomplete = False
     safe_to_resume = True
     try:
+        # Recheck after ptrace attachment to close the PID-reuse window between
+        # the worker's initial identity check and the actual memory transaction.
+        verify_process_identity(pid, expected_start_time, expected_session)
         tid = pid if pid in tids else tids[0]
         syscall_address = find_vdso_syscall(libc, tid, pid)
         writes = build_writes_for_target(
