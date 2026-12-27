@@ -388,7 +388,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
 
             supported_operations = {
                 "detour", "relative-detour", "rip-float", "rip-int",
-                "replace", "nop", "write", "float", "fill", "dump",
+                "replace", "nop", "write", "float", "fill", "dump", "watch",
             }
             required_fields = {
                 "detour": ("pattern", "overwrite", "asm"),
@@ -401,6 +401,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 "float": ("offset", "value"),
                 "fill": ("offset", "length"),
                 "dump": (),
+                "watch": ("offset", "length"),
             }
             operation_ids = [operation.get("id") for operation in operations]
             if any(not isinstance(operation_id, str) or not operation_id for operation_id in operation_ids):
@@ -429,6 +430,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     "float": {"offset", "value", "expect_bytes"},
                     "fill": {"offset", "length", "byte", "expect_bytes"},
                     "dump": {"offset", "length"},
+                    "watch": {"offset", "length", "output", "fields", "value_type", "max_events", "ip_offset", "ip_length"},
                 }
                 reject_unknown_fields(
                     operation,
@@ -446,7 +448,34 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 if "already_pattern" in operation:
                     parse_pattern(operation["already_pattern"])
 
-                if kind in {"detour", "relative-detour"}:
+                if kind == "watch":
+                    offset = require_int(operation["offset"], f"operation {operation['id']!r} offset", minimum=0)
+                    length = require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
+                    value_type = operation.get("value_type", "bytes")
+                    if value_type not in {"bytes", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"}:
+                        raise ValueError(f"operation {operation['id']!r}: unsupported value_type {value_type!r}")
+                    fields = operation.get("fields", [
+                        "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
+                        "address", "watch_address", "watch_size", "value_hex",
+                        "value", "access", "watch_id",
+                    ])
+                    if not isinstance(fields, list) or not fields or not all(field in {
+                        "timestamp_ns", "perf_time_ns", "pid", "tid", "ip", "address",
+                        "watch_address", "watch_size", "value_hex", "value", "access", "watch_id",
+                    } for field in fields):
+                        raise ValueError(f"operation {operation['id']!r}: fields contains an unsupported field")
+                    if len(set(fields)) != len(fields):
+                        raise ValueError(f"operation {operation['id']!r}: fields must not contain duplicates")
+                    if "output" in operation and (not isinstance(operation["output"], str) or not operation["output"]):
+                        raise ValueError(f"operation {operation['id']!r}: output must be a non-empty path")
+                    require_int(operation.get("max_events", 0), f"operation {operation['id']!r} max_events", minimum=0)
+                    if ("ip_offset" in operation) != ("ip_length" in operation):
+                        raise ValueError(f"operation {operation['id']!r}: ip_offset and ip_length must be specified together")
+                    if "ip_offset" in operation:
+                        require_int(operation["ip_offset"], f"operation {operation['id']!r} ip_offset", minimum=0)
+                        require_int(operation["ip_length"], f"operation {operation['id']!r} ip_length", minimum=1)
+
+                elif kind in {"detour", "relative-detour"}:
                     overwrite = require_int(operation["overwrite"], f"operation {operation['id']!r} overwrite", minimum=1)
                     minimum_overwrite = len(absolute_jump(0)) if kind == "detour" else 5
                     if overwrite < minimum_overwrite:
@@ -1561,7 +1590,7 @@ def require_instruction_span(code: bytes, offset: int, length: int, label: str) 
 def build_writes_for_target(
     pid: int, tid: int, syscall_address: int, target_address: int, target_size: int,
     target_ops: list[dict[str, Any]], parameters: dict[str, Any],
-    allocations: list[tuple[int, int]],
+    allocations: list[tuple[int, int]], watch_ranges: list[dict[str, Any]],
 ) -> list[PlannedWrite]:
     libc = get_libc()
     code = read_remote(libc, tid, target_address, target_size)
@@ -1590,6 +1619,28 @@ def build_writes_for_target(
                 raise RuntimeError(
                     f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}"
                 )
+
+        if kind == "watch":
+            offset = int(op["offset"])
+            length = int(op["length"])
+            require_method_range(offset, length, target_size, f"operation {op_id}")
+            watch_ranges.append({
+                "id": op_id,
+                "address": target_address + offset,
+                "length": length,
+                "target_address": target_address,
+                "output": op.get("_output"),
+                "fields": op.get("fields", [
+                    "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
+                    "address", "watch_address", "watch_size", "value_hex",
+                    "value", "access", "watch_id",
+                ]),
+                "value_type": op.get("value_type", "bytes"),
+                "max_events": int(op.get("max_events", 0)),
+                **({"ip_offset": int(op["ip_offset"]), "ip_length": int(op["ip_length"])}
+                   if "ip_offset" in op else {}),
+            })
+            continue
 
         if kind == "dump":
             offset = int(op.get("offset", 0))
@@ -1758,10 +1809,26 @@ def build_writes_for_target(
     return writes
 
 
+def append_watch_manifest(path: Path, pid: int, ranges: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = []
+    for item in ranges:
+        record = dict(item)
+        record["pid"] = pid
+        records.append(json.dumps(record, separators=(",", ":"), allow_nan=False))
+    if records:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(descriptor, ("\n".join(records) + "\n").encode())
+        finally:
+            os.close(descriptor)
+
+
 def apply_target_patch(
     pid: int, target_address: int, target_size: int,
     operations: list[dict[str, Any]], parameters: dict[str, Any],
     expected_start_time: int, expected_session: str,
+    debug_manifest: Path | None = None, debug_enabled: bool = False,
 ) -> None:
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
@@ -1771,6 +1838,7 @@ def apply_target_patch(
     libc = get_libc()
     tids = attach_all_threads(libc, pid)
     allocations: list[tuple[int, int]] = []
+    watch_ranges: list[dict[str, Any]] = []
     changed_pages: list[tuple[int, int]] = []
     applied: list[PlannedWrite] = []
     syscall_address: int | None = None
@@ -1785,13 +1853,31 @@ def apply_target_patch(
         syscall_address = find_vdso_syscall(libc, tid, pid)
         writes = build_writes_for_target(
             pid, tid, syscall_address, target_address, target_size,
-            operations, parameters, allocations,
+            operations, parameters, allocations, watch_ranges,
         )
+        if debug_enabled:
+            for write in writes:
+                watch_ranges.append({
+                    "id": f"debug:{write.label}",
+                    "address": write.address,
+                    "length": len(write.data),
+                    "target_address": target_address,
+                    "output": None,
+                    "fields": [
+                        "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
+                        "address", "watch_address", "watch_size", "value_hex",
+                        "value", "access", "watch_id",
+                    ],
+                    "value_type": "bytes",
+                    "max_events": 0,
+                })
         if not writes:
             if any(operation.get("kind") == "dump" for operation in operations):
                 print(f"[inspect] PID {pid}: read-only inspection completed; no memory writes")
-            else:
+            elif not watch_ranges:
                 print(f"[already] PID {pid}: all operations for this target are already applied")
+            if watch_ranges and debug_manifest is not None:
+                append_watch_manifest(debug_manifest, pid, watch_ranges)
             return
 
         # A patch target is one transaction: no two operations may alias bytes.
@@ -1841,6 +1927,9 @@ def apply_target_patch(
         # From this point onward the trampoline is reachable from live JIT code.
         restore_protections(libc, tid, syscall_address, changed_pages)
         changed_pages.clear()
+
+        if watch_ranges and debug_manifest is not None:
+            append_watch_manifest(debug_manifest, pid, watch_ranges)
 
         print(f"[applied] PID {pid}: {len(writes)} memory write(s)")
         for write in writes:
@@ -1907,14 +1996,25 @@ def helper_main(args: list[str]) -> int:
     expected_digest = args[7]
     expected_start_time = int(args[8], 0)
     expected_session = args[9]
+    debug_manifest = Path(args[10]) if len(args) > 10 and args[10] != "-" else None
+    debug_enabled = len(args) > 11 and args[11] == "1"
     verify_process_identity(pid, expected_start_time, expected_session)
     raw_document = patch_path.read_bytes()
     actual_digest = hashlib.sha256(raw_document).hexdigest()
     if actual_digest != expected_digest:
         fail("patch file changed after validation; refusing to execute an unvalidated patch")
     doc = tomllib.loads(raw_document.decode("utf-8"))
-    ops = [op for op in doc.get("operations", []) if op.get("target") == target_id]
-    apply_target_patch(pid, address, size, ops, params, expected_start_time, expected_session)
+    ops = [dict(op) for op in doc.get("operations", []) if op.get("target") == target_id]
+    for operation in ops:
+        if operation.get("kind") == "watch" and operation.get("output"):
+            output = Path(operation["output"]).expanduser()
+            if not output.is_absolute():
+                output = patch_path.parent / output
+            operation["_output"] = str(output.resolve())
+    apply_target_patch(
+        pid, address, size, ops, params, expected_start_time, expected_session,
+        debug_manifest, debug_enabled,
+    )
     return 0
 
 
@@ -1922,6 +2022,7 @@ def run_privileged_patch(
     pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
     session_id: str, expected_start_time: int,
     extra_parameters: dict[str, Any] | None = None,
+    debug_manifest: Path | None = None, debug_enabled: bool = False,
 ) -> int:
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
     all_parameters = dict(patch.parameters)
@@ -1939,7 +2040,8 @@ def run_privileged_patch(
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
                         str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
-                        params_toml, patch.content_sha256, str(expected_start_time), session_id]
+                        params_toml, patch.content_sha256, str(expected_start_time), session_id,
+                        str(debug_manifest) if debug_manifest else "-", "1" if debug_enabled else "0"]
     return subprocess.run(command, text=True).returncode
 
 
@@ -1967,6 +2069,7 @@ def main() -> int:
     parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
     parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
+    parser.add_argument("--debug", action="store_true", help="watch every memory range modified by patches and log writes to osurp-debug.jsonl")
     parser.add_argument("--timeout", type=int, help="seconds to wait for JIT targets")
     parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
     parser.add_argument(
@@ -2016,6 +2119,17 @@ def main() -> int:
     if args.validate:
         print(f"Validated {len(patches)} patch file(s). No process launched or attached.")
         return 0
+
+    monitor_enabled = args.debug or any(
+        operation.get("kind") == "watch"
+        for patch in patches for operation in patch.document["operations"]
+    )
+    debug_manifest = (
+        Path(f"/tmp/osurp-watch-{os.getpid()}-{uuid.uuid4().hex}.jsonl")
+        if monitor_enabled else None
+    )
+    if debug_manifest is not None:
+        debug_manifest.unlink(missing_ok=True)
 
     all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = [
         (patch, target)
@@ -2219,7 +2333,7 @@ def main() -> int:
             print(f"         {method_name}")
             rc = run_privileged_patch(
                 pid, address, size, patch, target["id"], session_id,
-                discovered_start_time, extra_parameters,
+                discovered_start_time, extra_parameters, debug_manifest, args.debug,
             )
             if rc == 0:
                 done.add(key)
@@ -2289,6 +2403,39 @@ def main() -> int:
             startup_gate_released.add(pid)
             print(f"[pre-jit] startup gate confirmed and released for PID {pid} ({status})")
 
+    if monitor_enabled and debug_manifest is not None and debug_manifest.is_file():
+        entries = [
+            json.loads(line) for line in debug_manifest.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        pids = sorted({entry["pid"] for entry in entries})
+        if pids:
+            debug_output = Path(__file__).resolve().with_name("osurp-debug.jsonl")
+            debug_output.touch(exist_ok=True)
+            os.chmod(debug_output, 0o666)
+            for watched_pid in pids:
+                identity = next(
+                    (entry for entry in resolved_entries.values() if entry[0] == watched_pid),
+                    None,
+                )
+                if identity is None:
+                    print(f"[debug] cannot resolve process identity for PID {watched_pid}", file=sys.stderr)
+                    continue
+                _, watched_start, _, _, _, _ = identity
+                prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+                command = prefix + [
+                    sys.executable, str(Path(__file__).resolve()), "--_debug-watch",
+                    str(watched_pid), str(watched_start), session_id,
+                    str(debug_manifest), str(debug_output),
+                ]
+                watcher = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                print(f"[debug] write watcher PID {watcher.pid}; log: {debug_output}")
+        else:
+            print("[debug] no memory ranges were modified or explicitly watched")
+        debug_manifest.unlink(missing_ok=True)
     if plan_file is not None:
         plan_file.unlink(missing_ok=True)
     if done:
@@ -2296,6 +2443,19 @@ def main() -> int:
     return 1 if failed else 0
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--_debug-watch":
+        try:
+            if len(sys.argv) != 7:
+                fail("invalid internal debug-watch arguments")
+            from osurp_watch import run_watchers
+            run_watchers(
+                int(sys.argv[2]), int(sys.argv[3]), sys.argv[4],
+                Path(sys.argv[5]), Path(sys.argv[6]),
+            )
+        except Exception as exc:
+            print(f"[debug watcher error] {exc}", file=sys.stderr)
+            raise SystemExit(1)
+        raise SystemExit(0)
     if len(sys.argv) > 1 and sys.argv[1] == "--_worker":
         try:
             raise SystemExit(helper_main(sys.argv[1:]))
