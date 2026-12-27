@@ -92,8 +92,10 @@ kind = "watch"
 offset = 0x120
 length = 4
 value_type = "u32"
+value_min = 10
+value_max = 100
 output = "state-writes.jsonl"
-fields = ["timestamp_ns", "tid", "ip", "address", "value", "watch_id"]
+fields = ["timestamp_ns", "tid", "ip", "address", "value", "value_type", "watch_id"]
 max_events = 1000
 
 # Optional: only log writes performed by instructions inside this method range.
