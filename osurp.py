@@ -60,6 +60,7 @@ MAP_ANONYMOUS = 0x20
 MAP_FIXED_NOREPLACE = 0x100000
 WORD_SIZE = ctypes.sizeof(ctypes.c_long)
 WORD_MASK = (1 << (WORD_SIZE * 8)) - 1
+PENDING_SIGNALS: dict[int, int] = {}
 
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):(f32bits|f32|u32|i32|u64|hex)\}")
 
@@ -761,6 +762,26 @@ def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
     return result
 
 
+def process_start_time(pid: int) -> int:
+    """Return Linux /proc starttime, robust to spaces and parentheses in comm."""
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    closing = stat.rfind(")")
+    if closing < 0:
+        raise RuntimeError(f"malformed /proc/{pid}/stat")
+    fields = stat[closing + 2:].split()
+    if len(fields) <= 19:
+        raise RuntimeError(f"incomplete /proc/{pid}/stat")
+    return int(fields[19])
+
+
+def verify_process_identity(pid: int, expected_start_time: int, expected_session: str) -> None:
+    if process_start_time(pid) != expected_start_time:
+        raise ProcessLookupError(f"PID {pid} was reused after target discovery")
+    actual_session = read_process_environment(pid).get("OSURP_SESSION_ID")
+    if not expected_session or actual_session != expected_session:
+        raise PermissionError(f"PID {pid} does not belong to the expected OSURP session")
+
+
 def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
     mappings: list[tuple[int, int, str, str]] = []
     for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
@@ -778,7 +799,7 @@ def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
 def address_is_mapped(pid: int, address: int, size: int = 1) -> bool:
     try:
         for start, end, perms, _ in process_mappings(pid):
-            if "r" in perms and start <= address and address + size <= end:
+            if "r" in perms and "x" in perms and start <= address and address + size <= end:
                 return True
     except OSError:
         return False
@@ -956,14 +977,18 @@ def list_tids(pid: int) -> set[int]:
         return set()
 
 
-def detach_all(libc, tids: list[int], signal_to_deliver: int = 0) -> None:
-    """Detach every traced thread, optionally delivering one signal on resume."""
+def detach_all(libc, tids: list[int], signal_to_deliver: int | None = None) -> list[str]:
+    """Detach every traced thread and report failures to the caller."""
+    errors: list[str] = []
     for tid in reversed(tids):
+        deliver = PENDING_SIGNALS.get(tid, 0) if signal_to_deliver is None else signal_to_deliver
         try:
-            ptrace_call(libc, PTRACE_DETACH, tid, data=signal_to_deliver)
+            ptrace_call(libc, PTRACE_DETACH, tid, data=deliver)
+            PENDING_SIGNALS.pop(tid, None)
         except OSError as exc:
             if exc.errno not in (errno.ESRCH, errno.ECHILD):
-                print(f"[warning] detach TID {tid}: {exc}", file=sys.stderr)
+                errors.append(f"TID {tid}: {exc}")
+    return errors
 
 
 def attach_all_threads(libc, pid: int) -> list[int]:
@@ -1052,9 +1077,10 @@ def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tupl
         ptrace_call(libc, PTRACE_SINGLESTEP, tid)
         stop_signal = wait_for_stop(tid)
         if stop_signal != signal.SIGTRAP:
+            PENDING_SIGNALS[tid] = stop_signal
             raise RuntimeError(
-                f"remote syscall single-step stopped with {signal.Signals(stop_signal).name}, "
-                "expected SIGTRAP"
+                f"remote syscall single-step was interrupted by "
+                f"{signal.Signals(stop_signal).name}; signal will be redelivered"
             )
         after = UserRegsStruct()
         ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(after))
@@ -1140,6 +1166,15 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
         binary_path = Path(temp_dir) / "patch.bin"
         source_path.write_text(wrapper, encoding="utf-8")
         subprocess.run(["as", "--64", "-o", str(object_path), str(source_path)], check=True, capture_output=True, text=True)
+        relocations = subprocess.run(
+            ["objdump", "-r", str(object_path)], check=True, capture_output=True, text=True
+        ).stdout
+        unresolved = [
+            line.strip() for line in relocations.splitlines()
+            if re.match(r"^[0-9a-fA-F]+\\s+R_X86_64_", line.strip())
+        ]
+        if unresolved:
+            raise ValueError("assembly contains unresolved relocations: " + "; ".join(unresolved))
         subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(object_path), str(binary_path)], check=True, capture_output=True, text=True)
         return binary_path.read_bytes()
 
@@ -1626,18 +1661,31 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
                         file=sys.stderr,
                     )
         if safe_to_resume:
-            detach_all(libc, tids)
-        else:
+            detach_errors = detach_all(libc, tids)
+            if detach_errors:
+                safe_to_resume = False
+                print("[critical] one or more threads could not be detached: " + "; ".join(detach_errors), file=sys.stderr)
+
+        if not safe_to_resume:
+            # SIGSTOP is process-wide, including threads detached earlier in cleanup.
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                print(f"[critical] could not stop target PID {pid}: {exc}", file=sys.stderr)
             print(
-                "[critical] target left stopped with SIGSTOP because rollback or page protections "
-                "could not be verified; inspect or terminate it before sending SIGCONT",
+                "[critical] target must remain stopped because rollback, page protections, "
+                "or ptrace detachment could not be verified",
                 file=sys.stderr,
             )
-            detach_all(libc, tids, signal_to_deliver=signal.SIGSTOP)
+            detach_errors = detach_all(libc, tids)
+            if detach_errors:
+                print("[critical] ptrace detach still failed: " + "; ".join(detach_errors), file=sys.stderr)
 
 
 def helper_main(args: list[str]) -> int:
-    if len(args) != 8:
+    if len(args) != 10:
         fail("invalid internal worker arguments")
     pid = int(args[1], 0)
     address = int(args[2], 0)
@@ -1646,6 +1694,9 @@ def helper_main(args: list[str]) -> int:
     target_id = args[5]
     params = tomllib.loads(args[6])
     expected_digest = args[7]
+    expected_start_time = int(args[8], 0)
+    expected_session = args[9]
+    verify_process_identity(pid, expected_start_time, expected_session)
     raw_document = patch_path.read_bytes()
     actual_digest = hashlib.sha256(raw_document).hexdigest()
     if actual_digest != expected_digest:
@@ -1658,7 +1709,7 @@ def helper_main(args: list[str]) -> int:
 
 def run_privileged_patch(
     pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
-    extra_parameters: dict[str, Any] | None = None,
+    session_id: str, extra_parameters: dict[str, Any] | None = None,
 ) -> int:
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
     all_parameters = dict(patch.parameters)
@@ -1674,9 +1725,10 @@ def run_privileged_patch(
         pairs.append(f"{key} = {rendered}")
     params_toml = "\n".join(pairs)
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    expected_start_time = process_start_time(pid)
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
                         str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
-                        params_toml, patch.content_sha256]
+                        params_toml, patch.content_sha256, str(expected_start_time), session_id]
     return subprocess.run(command, text=True).returncode
 
 
@@ -1754,8 +1806,8 @@ def main() -> int:
         if args.startup_gate_timeout is not None
         else int(general.get("startup_gate_timeout", STARTUP_GATE_TIMEOUT))
     )
-    if timeout <= 0 or poll_interval <= 0:
-        fail("timeout and poll interval must be positive")
+    if timeout <= 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
+        fail("timeout and poll interval must be finite and positive")
     if not 1 <= startup_gate_timeout <= 585:
         fail("startup_gate_timeout must be between 1 and 585 seconds")
 
@@ -1937,7 +1989,7 @@ def main() -> int:
 
             print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
             print(f"         {method_name}")
-            rc = run_privileged_patch(pid, address, size, patch, target["id"], extra_parameters)
+            rc = run_privileged_patch(pid, address, size, patch, target["id"], session_id, extra_parameters)
             if rc == 0:
                 done.add(key)
                 del pending[key]
