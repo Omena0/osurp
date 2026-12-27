@@ -685,12 +685,9 @@ def load_patches(
         fail("configuration references unknown patch IDs: " + ", ".join(sorted(unknown_patches)))
 
     known_parameters = {
-        f"{patch_id}.{name}"
-        for patch_path in directory.glob("*.patch")
-        for patch_document in [tomllib.loads(patch_path.read_text(encoding="utf-8"))]
-        for patch_id in [patch_document.get("patch", {}).get("id")]
-        if isinstance(patch_id, str)
-        for name in patch_document.get("parameters", {})
+        f"{patch.patch_id}.{name}"
+        for patch in loaded
+        for name in patch.document.get("parameters", {})
     }
     unknown_overrides = set(overrides) - known_parameters
     if unknown_overrides:
