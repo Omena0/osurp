@@ -48,7 +48,7 @@ jobs:
               assert operation['already_pattern_offset'] == offset
               assembled = osurp.assemble_x64(operation['asm'], {parameter: 0.15})
               assert assembled.startswith(bytes.fromhex('C5 FA 10 5D 2C'))
-              assert b'\\xeb\\x05' in assembled
+              assert bytes.fromhex('EB 05') in assembled
               assert len(assembled) < 4096
 
           hook = Path('prejit/StartupHook.cs').read_text()
