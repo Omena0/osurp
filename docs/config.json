@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/Omena0/fr-docs/main/config.schema.json",
-  "project_name": "osurp",
+  "project_name": "OSURP",
   "copyright_holder": "Omena0",
   "project_url": "https://github.com/Omena0/osurp",
   "site_path_prefix": "/osurp",
@@ -11,10 +11,23 @@
     [
       "Getting Started",
       [
-        [
-          "index",
-          "Home"
-        ]
+        ["index", "Overview"],
+        ["quickstart", "Quick start"],
+        ["configuration", "Configuration"]
+      ]
+    ],
+    [
+      "Patch Authoring",
+      [
+        ["patch-format", "Patch format"],
+        ["operations", "Operations"]
+      ]
+    ],
+    [
+      "Internals",
+      [
+        ["architecture", "Architecture"],
+        ["development", "Development"]
       ]
     ]
   ],
@@ -31,18 +44,9 @@
     "live_label": "Live"
   },
   "source_files": {
-    "search_dirs": [
-      "parent",
-      "src_parent",
-      "docs"
-    ],
-    "patterns": [
-      "docs/src/*.md",
-      "docs/*.js",
-      "docs/*.css",
-      "*.py"
-    ],
-    "ignore_dirs": []
+    "search_dirs": ["parent", "src_parent", "docs"],
+    "patterns": ["docs/src/*.md", "docs/*.js", "docs/*.css", "*.py"],
+    "ignore_dirs": ["docs/site"]
   },
   "features": {
     "backlinks": true,
