@@ -43,8 +43,6 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-circle_alpha = 0.50
-slider_head_alpha = 0.50
 slider_body_alpha = 0.50
 ```
 
@@ -71,15 +69,15 @@ py osurp.py --validate
   CoreCLR profiling API to replace that getter's IL with `return true` in
   memory, before it is JIT-compiled. This makes the normal
   `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
-- The managed startup hook uses `RuntimeHelpers.PrepareMethod` to compile
-  the Argon circle callback, Argon skin transformer, and Drawable alpha getter
-  before gameplay creates hit objects. The external patcher can therefore patch them
-  before their first normal invocation. This avoids the first-object race that
-  occurs with post-JIT polling alone.
-- Circle callback, slider-body transformer, and the alpha-getter dependency are
-  discovered independently. Slider heads share the circle callback; the patch
-  distinguishes them by reading `outerFill.Alpha` (0 for slider heads, 1 for
-  ordinary hit circles).
+- The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)` and
+  `OsuArgonSkinTransformer.GetDrawableComponent`. The constructor's boolean is
+  the authoritative discriminator: the transformer passes `true` for
+  `HitCircle` and `false` for `SliderHeadHitCircle`.
+- The old circle-colour callback detour has been removed. It depended on
+  fragile register/SIMD preservation and modified an unrelated callback path.
+  The current patch dumps the constructor's JIT code for inspection so opacity
+  constants can be changed at the constructor's own Alpha assignment without
+  disturbing normal hit circles.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -104,15 +102,16 @@ contains:
 | `write` | Write arbitrary bytes at a method-relative offset |
 | `float` | Write an IEEE-754 float |
 | `fill` | Fill memory with a chosen byte |
+| `dump` | Save a method's native code to a read-only diagnostic file |
 | `rip-float` | Patch a RIP-relative float constant |
 | `rip-int` | Patch a RIP-relative integer constant |
 | `detour` | Redirect execution to an assembled trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
-Assembly blocks support typed parameter substitution, for example
-`${circle_alpha:f32bits}`. Detours are assembled with GNU `as`, receive an
-absolute jump back to the original code, and must preserve registers, flags,
-stack state, and ABI requirements as appropriate.
+Assembly blocks support typed parameter substitution. Detours are assembled
+with GNU `as` and require careful preservation of registers, flags, stack
+state, and ABI requirements. OSURP's Argon opacity patch no longer uses a
+detour for circle classification.
 
 See `patches/argon-opacity.patch` for a complete example.
 
