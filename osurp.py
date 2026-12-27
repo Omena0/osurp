@@ -452,8 +452,14 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     offset = require_int(operation["offset"], f"operation {operation['id']!r} offset", minimum=0)
                     length = require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
                     value_type = operation.get("value_type", "bytes")
-                    if value_type not in {"bytes", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"}:
+                    value_sizes = {
+                        "bytes": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2,
+                        "u32": 4, "i32": 4, "f32": 4, "u64": 8, "i64": 8, "f64": 8,
+                    }
+                    if value_type not in value_sizes:
                         raise ValueError(f"operation {operation['id']!r}: unsupported value_type {value_type!r}")
+                    if value_type != "bytes" and length < value_sizes[value_type]:
+                        raise ValueError(f"operation {operation['id']!r}: length is too short for value_type {value_type!r}")
                     fields = operation.get("fields", [
                         "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                         "address", "watch_address", "watch_size", "value_hex",
@@ -1624,6 +1630,11 @@ def build_writes_for_target(
             offset = int(op["offset"])
             length = int(op["length"])
             require_method_range(offset, length, target_size, f"operation {op_id}")
+            if "ip_offset" in op:
+                require_method_range(
+                    int(op["ip_offset"]), int(op["ip_length"]), target_size,
+                    f"operation {op_id} instruction filter",
+                )
             watch_ranges.append({
                 "id": op_id,
                 "address": target_address + offset,
