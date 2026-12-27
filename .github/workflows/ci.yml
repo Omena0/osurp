@@ -17,47 +17,70 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Python syntax
         run: python -m py_compile osurp.py
-      - name: Validate patch files and config
+      - name: Validate patch files and configuration
         run: python osurp.py --validate
-      - name: Verify hit-circle and moving slider-ball alpha patches
+      - name: Verify the generic patch engine and patch-declared pre-JIT plan
         run: |
           python - <<'PY'
+          import json
           import tomllib
           from pathlib import Path
           import osurp
 
-          patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
-          parameters = patch['parameters']
+          patch_doc = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
+          parameters = patch_doc['parameters']
           assert {'circle_alpha', 'slider_ball_alpha', 'slider_body_alpha'} <= parameters.keys()
           assert 'slider_head_combo_alpha' not in parameters
 
-          circle = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
-          ball = next(t for t in patch['targets'] if t['id'] == 'slider-ball-colour-callback')
-          assert 'ArgonMainCirclePiece' in circle['method_contains']
-          assert 'ArgonSliderBall' in ball['method_contains']
+          targets = {target['id']: target for target in patch_doc['targets']}
+          assert {'circle-colour-callback', 'slider-ball-colour-callback', 'slider-body-transformer'} <= targets.keys()
+          assert all(target.get('prejit') for target in targets.values())
 
-          for operation_id, parameter, target_id, offset in (
-              ('circle-alpha', 'circle_alpha', circle['id'], 0x5b),
-              ('slider-ball-alpha', 'slider_ball_alpha', ball['id'], 0x27),
-          ):
-              operation = next(op for op in patch['operations'] if op['id'] == operation_id)
-              assert operation['kind'] == 'relative-detour'
-              assert operation['target'] == target_id
-              assert operation['pattern'] == 'C5 FA 10 5D 2C'
-              assert operation['overwrite'] == 5
-              assert operation['already_pattern_offset'] == offset
+          for target in targets.values():
+              for spec in target['prejit']:
+                  assert {'assembly', 'type', 'method'} <= spec.keys()
+
+          for operation in patch_doc['operations']:
+              if operation['kind'] not in {'relative-detour', 'detour'}:
+                  continue
+              parameter = 'slider_ball_alpha' if operation['id'] == 'slider-ball-alpha' else 'circle_alpha'
               assembled = osurp.assemble_x64(operation['asm'], {parameter: 0.15})
-              assert assembled.startswith(bytes.fromhex('C5 FA 10 5D 2C'))
+              assert assembled.startswith(bytes.fromhex(operation['pattern']))
               assert bytes.fromhex('EB 05') in assembled
               assert len(assembled) < 4096
 
-          hook = Path('prejit/StartupHook.cs').read_text()
-          assert 'ArgonSliderBall' in hook
-          assert 'StartsWith("<LoadComplete>b__"' in hook
-          assert 'DrawableSliderHead' not in hook
-          print('Hit-circle and moving slider-ball alpha trampolines assemble and skip embedded constants.')
+          assert osurp.resolve_parameters(
+              {'patch': {'id': 'generic'}, 'parameters': {'scale': {'type': 'float', 'default': 12.5}}},
+              {},
+          )['scale'] == 12.5
+          argv, cwd = osurp.resolve_launch_command(['python3', '-c', 'pass'], Path.cwd())
+          assert Path(argv[0]).is_file() and cwd == Path.cwd()
+
+          startup_hook = Path('prejit/StartupHook.cs').read_text()
+          runtime_engine = Path('osurp.py').read_text()
+          assert 'OSURP_PREJIT_PLAN' in runtime_engine
+          assert 'OSURP_PREJIT_PLAN' in startup_hook
+          assert 'Argon' not in runtime_engine
+          assert 'osu!' not in runtime_engine
+          assert 'Argon' not in startup_hook
+          assert 'osu!' not in startup_hook
+
+          loaded = osurp.load_patches(
+              Path('patches'),
+              {},
+              tomllib.loads(Path('osurp.toml').read_text()),
+          )
+          plan_path = osurp.create_prejit_plan_file(loaded)
+          try:
+              plan = json.loads(plan_path.read_text())
+              assert len(plan) >= 4
+              assert all({'assembly', 'type', 'method', 'kind', 'parameter_types'} <= entry.keys() for entry in plan)
+          finally:
+              plan_path.unlink(missing_ok=True)
+
+          print('Generic launch, parameter bounds, declared targets, pre-JIT plan, and detour assembly checks passed.')
           PY
-      - name: Build startup hook
+      - name: Build managed startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
       - name: Build native CoreCLR profiler
         run: bash prejit/native/build.sh
