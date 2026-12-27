@@ -19,18 +19,36 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Validate constructor inspection target
+      - name: Verify constructor alpha patch and register-neutral jumps
         run: |
           python - <<'PY'
           import tomllib
           from pathlib import Path
+          import osurp
+
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
           target = next(t for t in patch['targets'] if t['id'] == 'circle-piece-constructor')
           assert '::.ctor(bool)' in target['method_contains']
-          operation = next(op for op in patch['operations'] if op['id'] == 'inspect-circle-piece-constructor')
-          assert operation['kind'] == 'dump'
-          assert operation['target'] == target['id']
-          print('ArgonMainCirclePiece(bool) is preselected for read-only native inspection')
+
+          operation = next(op for op in patch['operations'] if op['id'] == 'circle-and-slider-head-alpha')
+          signature, _ = osurp.parse_pattern(operation['pattern'])
+          assert len(signature) == operation['overwrite'] == 19
+          assert operation['kind'] == 'detour'
+          assert 'test r15b, r15b' in operation['asm']
+          assert 'slider_head_alpha:f32bits' in operation['asm']
+          assert 'circle_alpha:f32bits' in operation['asm']
+
+          parameters = {'circle_alpha': 0.3, 'slider_head_alpha': 0.1}
+          assembled = osurp.assemble_x64(operation['asm'], parameters)
+          expected = bytes.fromhex(
+              '45 84 ff 75 0b b8 cd cc cc 3d 66 0f 6e c0 '
+              'eb 09 b8 9a 99 99 3e 66 0f 6e c0'
+          )
+          assert assembled == expected, assembled.hex(' ')
+          assert osurp.absolute_jump(0x1122334455667788) == bytes.fromhex(
+              'ff 25 00 00 00 00 88 77 66 55 44 33 22 11'
+          )
+          print('Constructor alpha branches assemble exactly; detour jumps do not clobber GPRs.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
