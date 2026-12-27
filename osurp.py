@@ -2473,6 +2473,16 @@ if __name__ == "__main__":
                 Path(sys.argv[5]), Path(sys.argv[6]),
             )
         except Exception as exc:
+            try:
+                error_path = Path(sys.argv[6]) if len(sys.argv) > 6 else Path(__file__).with_name("osurp-debug.jsonl")
+                with error_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({
+                        "timestamp_ns": time.time_ns(),
+                        "access": "watcher_error",
+                        "error": str(exc),
+                    }, separators=(",", ":")) + "\\n")
+            except OSError:
+                pass
             print(f"[debug watcher error] {exc}", file=sys.stderr)
             raise SystemExit(1)
         raise SystemExit(0)
