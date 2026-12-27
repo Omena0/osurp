@@ -396,5 +396,29 @@ class GenericEngineTests(unittest.TestCase):
             self.assertEqual(record["address"], 0x1000)
 
 
+    def test_write_watch_accepts_numeric_value_filters(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'offset = 0\\nlength = 4\\nvalue_type = "u32"\\n'
+                'value_min = 10\\nvalue_max = 100\\nvalue_equals = 42\\n',
+                kind="watch",
+            )
+            self.assertEqual(self.load(directory)[0].patch_id, "fixture")
+
+    def test_write_watch_rejects_reversed_numeric_filter_bounds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'offset = 0\\nlength = 4\\nvalue_type = "u32"\\n'
+                'value_min = 100\\nvalue_max = 10\\n',
+                kind="watch",
+            )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+
 if __name__ == "__main__":
     unittest.main()
