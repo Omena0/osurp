@@ -19,33 +19,43 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Verify independent component alpha settings
+      - name: Verify independent circle/head runtime-type detour
         run: |
           python - <<'PY'
           import tomllib
           from pathlib import Path
+          import osurp
 
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
           parameters = patch['parameters']
           assert 'circle_combo_alpha' in parameters
           assert 'slider_head_combo_alpha' in parameters
-          assert parameters['circle_combo_alpha']['default'] == parameters['slider_head_combo_alpha']['default']
 
           callback = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
-          getter = next(t for t in patch['targets'] if t['id'] == 'drawable-alpha-getter')
           assert '<LoadComplete>b__23_1' in callback['method_contains']
-          assert 'get_Alpha' in getter['method_contains']
+          operation = next(op for op in patch['operations'] if op['id'] == 'independent-circle-head-alpha')
+          assert operation['kind'] == 'relative-detour'
+          assert operation['pattern'] == 'C5 FA 10 5D 2C'
+          assert operation['overwrite'] == 5
+          assert operation['already_pattern_offset'] == 0x5b
 
-          callback_dump = next(op for op in patch['operations'] if op['id'] == 'inspect-circle-colour-callback')
-          getter_dump = next(op for op in patch['operations'] if op['id'] == 'inspect-drawable-alpha-getter')
-          assert callback_dump['kind'] == getter_dump['kind'] == 'dump'
-          assert callback_dump['target'] == callback['id']
-          assert getter_dump['target'] == getter['id']
+          asm_parameters = {
+              'circle_combo_alpha': 0.15,
+              'slider_head_combo_alpha': 0.05,
+              '_drawable_object_offset': 0x318,
+              '_slider_head_method_table': 0x7f1234567890,
+          }
+          assembled = osurp.assemble_x64(operation['asm'], asm_parameters)
+          assert assembled.startswith(bytes.fromhex('C5 FA 10 5D 2C'))
+          assert len(assembled) < 4096
+          assert b'\x48\xba' in assembled  # movabs rdx, imm64
 
           hook = Path('prejit/StartupHook.cs').read_text()
-          assert 'PrepareFramework(assembly)' in hook
-          assert 'Drawable.get_Alpha' in hook
-          print('Separate circle/head controls exist; the exact per-instance discriminator is inspected before patching.')
+          assert 'DrawableSliderHead' in hook
+          assert 'TypeHandle.Value' in hook
+          assert 'GetFieldOffset' in hook
+          assert 'GetUninitializedObject' in hook
+          print('Circle/head alpha branches assemble and use the exact DrawableSliderHead runtime type.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
