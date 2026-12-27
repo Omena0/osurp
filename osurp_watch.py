@@ -229,6 +229,7 @@ def _read_value(pid: int, address: int, length: int) -> str:
 def run_watchers(
     pid: int,
     target_address: int,
+    target_size: int,
     operations: list[dict[str, Any]],
     expected_start_time: int,
     expected_session: str,
@@ -244,6 +245,14 @@ def run_watchers(
     watch_specs: list[dict[str, Any]] = []
     total_slots = 0
     for operation in operations:
+        if operation["offset"] + operation["length"] > target_size:
+            raise ValueError(
+                f"watch operation {operation['id']!r} exceeds its target method"
+            )
+        if "ip_offset" in operation and operation["ip_offset"] + operation["ip_length"] > target_size:
+            raise ValueError(
+                f"watch operation {operation['id']!r} instruction filter exceeds its target method"
+            )
         absolute = target_address + operation["offset"]
         chunks = plan_chunks(absolute, operation["length"])
         total_slots += len(chunks)
