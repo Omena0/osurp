@@ -37,4 +37,10 @@ jobs:
           print(f'assembled {len(code)} bytes')
           PY
       - name: Build startup hook
-        run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --nologo
+        run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
+      - name: Build native CoreCLR profiler
+        run: bash prejit/native/build.sh
+      - name: Build profiler probe
+        run: dotnet build prejit/native/tests/ProfilerProbe.csproj --configuration Release --nologo
+      - name: Verify native profiler re-enables managed startup hooks
+        run: python prejit/native/tests/run_probe.py
