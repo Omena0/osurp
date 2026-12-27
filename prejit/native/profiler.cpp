@@ -306,6 +306,10 @@ private:
         if (!IsCoreLibraryModule(modulePath))
             return;
 
+        std::lock_guard<std::mutex> patchLock(patchMutex_);
+        if (patched_.load(std::memory_order_acquire))
+            return;
+
         Log("found CoreLib module: System.Private.CoreLib.dll");
 
         IMetaDataImport* metadata = nullptr;
@@ -440,6 +444,7 @@ private:
 
     std::atomic<ULONG> refCount_{0};
     std::atomic<bool> patched_{false};
+    std::mutex patchMutex_;
     ICorProfilerInfo* info_ = nullptr;
 };
 
