@@ -53,8 +53,12 @@ jobs:
               {'patch': {'id': 'generic'}, 'parameters': {'scale': {'type': 'float', 'default': 12.5}}},
               {},
           )['scale'] == 12.5
-          argv, cwd = osurp.resolve_launch_command(['python3', '-c', 'pass'], Path.cwd())
+          argv, cwd = osurp.resolve_launch_command(
+              "python3 -c 'print(1)' --mode production 'two words'",
+              Path.cwd(),
+          )
           assert Path(argv[0]).is_file() and cwd == Path.cwd()
+          assert argv[1:] == ['-c', 'print(1)', '--mode', 'production', 'two words']
 
           startup_hook = Path('prejit/StartupHook.cs').read_text()
           runtime_engine = Path('osurp.py').read_text()
