@@ -87,6 +87,18 @@ def _tids(pid: int) -> set[int]:
         return set()
 
 
+def _chunks(start: int, length: int) -> list[tuple[int, int]]:
+    """Split a range into the fewest naturally aligned x86 data-breakpoint chunks."""
+    chunks = []
+    cursor, remaining = start, length
+    while remaining:
+        size = next(n for n in (8, 4, 2, 1) if n <= remaining and cursor % n == 0)
+        chunks.append((cursor, size))
+        cursor += size
+        remaining -= size
+    return chunks
+
+
 def _open_event(tid: int, address: int, length: int, access: str) -> tuple[int, mmap.mmap]:
     attr = PerfEventAttr()
     attr.type = PERF_TYPE_BREAKPOINT
