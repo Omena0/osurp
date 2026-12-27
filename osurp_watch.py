@@ -103,7 +103,7 @@ def _open_event(tid: int, address: int, length: int) -> tuple[int, mmap.mmap]:
     attr.size = ctypes.sizeof(PerfEventAttr)
     attr.sample_period = 1
     attr.sample_type = SAMPLE_TYPE
-    attr.flags = (1 << 0) | (1 << 5) | (1 << 6)  # disabled, exclude kernel, exclude hypervisor
+    attr.flags = (1 << 0) | (1 << 6)  # disabled, exclude hypervisor; include user- and kernel-mode data accesses
     attr.wakeup_events = 1
     attr.bp_type = HW_BREAKPOINT_RW
     attr.config1 = address
