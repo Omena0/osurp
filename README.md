@@ -1,139 +1,120 @@
-# osu! Runtime Patcher (OSURP)
+# OSURP — Runtime JIT Patcher
 
-A Linux x86_64 runtime patch loader for osu!lazer. OSURP launches the official
-AppImage, loads declarative `.patch` files, pre-JITs selected methods through a
-.NET startup hook, and patches the resulting native code in the running process.
-A small native CoreCLR profiler enables startup hooks in memory when the
-published runtime config has explicitly disabled them. OSURP never modifies the
-AppImage, runtimeconfig, or managed assemblies on disk.
+OSURP is a declarative, Linux x86-64 runtime patch engine for applications running on **.NET CoreCLR**. It discovers JIT-compiled methods from CoreCLR perf maps and applies target-specific patch files to the running process.
+
+The patch engine is application-agnostic: method selectors, pre-JIT declarations, parameters, byte signatures, memory writes, and detours live in TOML patch files. Adding a patch should not require application-specific code in the engine or startup hook.
+
+OSURP does not modify the target executable, runtime configuration, or managed assemblies on disk. Patches affect only the current process.
+
+## Documentation
+
+The complete guide is under [docs/src](docs/src/):
+
+- [Overview](docs/src/index.md)
+- [Quick start](docs/src/quickstart.md)
+- [Configuration](docs/src/configuration.md)
+- [Patch format](docs/src/patch-format.md)
+- [Operations](docs/src/operations.md)
+- [Architecture](docs/src/architecture.md)
+- [Development](docs/src/development.md)
+
+The documentation site is built and deployed automatically from these sources by the fr-docs GitHub Action.
+
+## Requirements
+
+- Linux x86-64.
+- Python 3.11 or newer.
+- .NET 10 SDK for the managed startup hook.
+- GCC or Clang with C++17 support for the native CoreCLR profiler.
+- GNU binutils: `as`, `objcopy`, and `objdump`.
+- `sudo` and permission to trace the target process with `ptrace`.
+
+The first native-profiler build downloads a pinned set of Microsoft CoreCLR profiling headers and verifies their Git blob hashes.
 
 ## Quick start
 
-Requirements:
-
-- Linux x86_64
-- Python 3.11+
-- .NET 10 SDK (used once to build the managed startup hook)
-- Clang or GCC with C++17 support (used to build the native CoreCLR profiler)
-- Internet access for the first native-profiler build (to fetch pinned Microsoft profiling headers)
-- GNU binutils (`as` and `objcopy`) for patch files containing assembly
-- `sudo` and permission to ptrace the osu! process
+Clone the repository:
 
 ```bash
 git clone https://github.com/Omena0/osurp
 cd osurp
-py osurp.py
 ```
 
-The default AppImage path is `~/osu/osu.AppImage`. OSURP asks for the sudo
-password before launching the game, then keeps the sudo ticket alive and uses
-non-interactive privileged workers for patches.
-
-## Configuration
-
-Edit `osurp.toml`. Each patch has its own section under `[patches]`:
+Set the target command in `osurp.toml`:
 
 ```toml
 [general]
-game = "~/osu/osu.AppImage"
+command = ["~/osu/osu.AppImage"]
+working_directory = "~/osu"
 patch_dir = "patches"
 timeout = 1800
 poll_interval = 0.02
 startup_gate_timeout = 15
-
-[patches.argon-opacity]
-enabled = true
-circle_alpha = 0.15
-slider_ball_alpha = 0.15
-slider_body_alpha = 0.15
 ```
 
-CLI overrides take precedence over the config:
+The example config targets osu!, but the engine accepts any launch command that hosts a supported CoreCLR runtime. For example:
+
+```toml
+[general]
+command = ["dotnet", "MyApplication.dll", "--mode", "production"]
+working_directory = "~/apps/my-application"
+patch_dir = "patches"
+```
+
+Validate enabled patches, then launch:
+
+```bash
+py osurp.py --validate
+py osurp.py
+```
+
+OSURP authenticates sudo before launch, enables CoreCLR profiling and perf maps, prepares methods declared by patch files, and applies operations when their JIT targets are discovered.
+
+To launch a different command for one run:
+
+```bash
+py osurp.py --launch dotnet MyApplication.dll --cwd ~/apps/my-application
+```
+
+To override a patch parameter:
 
 ```bash
 py osurp.py --set argon-opacity.slider_ball_alpha=0.05
-py osurp.py --set argon-opacity.circle_alpha=0.15
-py osurp.py --set argon-opacity.slider_body_alpha=0.65
-py osurp.py --validate
 ```
 
-## Process behaviour
+See the [quick start](docs/src/quickstart.md) and [configuration reference](docs/src/configuration.md) for all options.
 
-- If no osu! instance is running, OSURP builds its managed startup hook and
-  native CoreCLR profiler, then starts the configured AppImage with perf-map,
-  deterministic-JIT, profiler, and startup-hook environment variables.
-- If an already-running instance was launched with OSURP's environment and
-  startup hook, OSURP attaches to it rather than starting another copy.
-- If osu! is already running without those settings, OSURP exits and asks you
-  to close it. Perf-map/JIT patching cannot be retrofitted into an uninstrumented
-  process.
-- osu!lazer's published runtime configuration disables
-  `System.StartupHookProvider.IsSupported`. OSURP's native profiler uses the
-  CoreCLR profiling API to replace that getter's IL with `return true` in
-  memory, before it is JIT-compiled. This makes the normal
-  `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
-- The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
-  the `ArgonMainCirclePiece.<LoadComplete>b__23_1` colour callback, and
-  ArgonSliderBall's generated `LoadComplete` callback.
-- The slider start circle is an `ArgonMainCirclePiece`, so it deliberately
-  shares `circle_alpha` with ordinary hit circles. The moving ball is a
-  separate skin drawable, `ArgonSliderBall`, selected by
-  `OsuSkinComponents.SliderBall`.
-- `circle_alpha` scales the alpha channel of combo-coloured hit-circle layers,
-  including slider start circles. `slider_ball_alpha` independently scales
-  the moving slider ball's incoming colour alpha. `slider_body_alpha`
-  controls slider-body opacity.
+## Patch engine
 
-The native profiler's diagnostics are written to
-`/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
-`/tmp/osurp-prejit-PID.log`. The first build fetches pinned CoreCLR profiling
-headers from Microsoft's `dotnet/samples` repository and verifies their Git
-blob hashes before compiling.
+Patch files are TOML documents in `patches/`. Each patch defines its own:
 
-## Patch files
+- Parameters and bounds.
+- JIT method selectors and match policy.
+- Optional startup pre-JIT reflection entries.
+- Target dependencies and discovery-only methods.
+- Signature-matched operations.
 
-Drop any number of TOML-formatted `*.patch` files into `patches/`. Each file
-contains:
+Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, and absolute or relative native detours. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
 
-- `[patch]`: ID, name, version, format, enabled state.
-- `[parameters.NAME]`: typed configurable values.
-- `[[targets]]`: independently discovered JIT methods and optional dependencies.
-- `[[operations]]`: native-code or data patch operations.
+See [patch format](docs/src/patch-format.md) and [operations](docs/src/operations.md) for the complete schema and examples.
 
-| Operation | Purpose |
-|---|---|
-| `replace` | Replace matching machine code |
-| `nop` | NOP out instructions |
-| `write` | Write arbitrary bytes at a method-relative offset |
-| `float` | Write an IEEE-754 float |
-| `fill` | Fill memory with a chosen byte |
-| `dump` | Save a method's native code to a read-only diagnostic file |
-| `rip-float` | Patch a RIP-relative float constant |
-| `rip-int` | Patch a RIP-relative integer constant |
-| `detour` | Redirect execution to an assembled trampoline |
-| `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
+## Runtime model
 
-Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
-Assembly blocks support typed parameter substitution. Absolute detours use
-RIP-relative indirect jumps; relative detours use 5-byte `jmp rel32` branches
-to a trampoline allocated inside the signed 32-bit reach. Neither jump
-clobbers a general-purpose register. Injected assembly must still preserve
-registers and stack state it modifies and respect the ABI.
+OSURP uses three layers:
 
-See `patches/argon-opacity.patch` for a complete example.
+1. **Native CoreCLR profiler.** It enables the managed startup-hook provider in memory where the runtime configuration disables it. It does not patch application assemblies.
+2. **Managed startup hook.** It reads a pre-JIT plan generated from enabled patch files and prepares the declared methods through reflection. It contains no target-application class or method names.
+3. **Python patch engine.** It discovers JIT entries, stops target threads, verifies signatures, performs W^X memory updates, verifies writes, and restores protections.
+
+Detours use register-neutral jump stubs. The trampoline assembly is responsible for preserving the target method's required semantics and ABI; OSURP does not automatically relocate overwritten instructions or save every register.
 
 ## Safety and compatibility
 
-- Linux x86_64 only.
-- The patch worker stops all target threads, validates signatures and expected
-  constants, temporarily changes page permissions, performs writes, verifies
-  them, restores original permissions, and resumes the process.
-- Each target is applied independently as soon as its JIT entry appears.
-- The startup gate holds initial game loading for up to `startup_gate_timeout`
-  seconds (15 by default). If a target is still missing, osu! is released and
-  OSURP continues watching for late JIT entries; the managed hook has a
-  separate fail-open timeout as a fallback.
-- Detour operations can specify `already_pattern` to make repeated OSURP runs
-  idempotent.
-- Patches only affect the current process. Restart osu! to restore original code.
-- Patch files can contain native assembly. Only load patch files you trust.
+- Linux x86-64 and CoreCLR only.
+- An uninstrumented process must be launched through OSURP; perf-map and startup-profiler setup cannot be retrofitted after startup.
+- Detour assembly must match the exact JIT code and runtime version being patched.
+- OSURP stops all target threads while writing. It temporarily makes affected code pages writable and non-executable, verifies writes, and restores their prior permissions.
+- Patch files contain executable native assembly and are applied by a privileged worker. Only load patch files you trust.
+- Patches are process-local. Restart the target to restore original code and data.
+
+The [architecture guide](docs/src/architecture.md) describes the profiler, startup gate, ptrace backend, trampolines, and transaction model.
