@@ -18,6 +18,7 @@ import platform
 import re
 import shutil
 import shlex
+import signal
 import struct
 import subprocess
 import sys
@@ -771,15 +772,15 @@ def ptrace_pointer(libc, request: int, tid: int, address: int, pointer) -> int:
     return int(result) & WORD_MASK
 
 
-def wait_for_stop(tid: int) -> None:
+def wait_for_stop(tid: int) -> int:
     while True:
         waited, status = os.waitpid(tid, PTRACE_WALL)
         if waited != tid:
             raise RuntimeError(f"waitpid returned {waited}, expected {tid}")
         if os.WIFSTOPPED(status):
-            return
+            return os.WSTOPSIG(status)
         if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-            raise ProcessLookupError(f"thread {tid} exited while attaching")
+            raise ProcessLookupError(f"thread {tid} exited while being traced")
 
 
 def list_tids(pid: int) -> set[int]:
@@ -882,7 +883,12 @@ def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tupl
     try:
         ptrace_pointer(libc, PTRACE_SETREGS, tid, 0, ctypes.byref(modified))
         ptrace_call(libc, PTRACE_SINGLESTEP, tid)
-        wait_for_stop(tid)
+        stop_signal = wait_for_stop(tid)
+        if stop_signal != signal.SIGTRAP:
+            raise RuntimeError(
+                f"remote syscall single-step stopped with {signal.Signals(stop_signal).name}, "
+                "expected SIGTRAP"
+            )
         after = UserRegsStruct()
         ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(after))
         result = ctypes.c_longlong(after.rax).value
@@ -969,6 +975,8 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
 
 def allocate_trampoline(libc, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
     page_size = os.sysconf("SC_PAGE_SIZE")
+    if not code or len(code) > page_size:
+        raise ValueError(f"trampoline size {len(code)} is outside a single page")
     address = remote_syscall(libc, tid, syscall_address, SYS_MMAP,
                              (0, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, WORD_MASK, 0))
     try:
@@ -1383,8 +1391,10 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
         )
         try:
             for write in writes:
-                write_remote(libc, tid, write.address, write.data)
+                # Mark the write as attempted before touching remote memory:
+                # write_remote may fail after modifying only some machine words.
                 applied.append(write)
+                write_remote(libc, tid, write.address, write.data)
 
             for write in writes:
                 actual = read_remote(libc, tid, write.address, len(write.data))
@@ -1396,6 +1406,8 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
             for write in reversed(applied):
                 try:
                     write_remote(libc, tid, write.address, write.original)
+                    if read_remote(libc, tid, write.address, len(write.original)) != write.original:
+                        raise RuntimeError("restored bytes did not verify")
                 except Exception as rollback_error:
                     rollback_incomplete = True
                     print(
