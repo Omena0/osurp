@@ -206,6 +206,25 @@ class GenericEngineTests(unittest.TestCase):
         )
 
 
+
+    def test_partial_attach_retries_transient_detach_without_stopping_target(self):
+        with (
+            patch.object(osurp, "list_tids", return_value={12345}),
+            patch.object(osurp, "wait_for_stop", side_effect=RuntimeError("wait failed")),
+            patch.object(
+                osurp, "ptrace_call",
+                side_effect=[0, OSError(errno.EIO, "transient detach"), 0],
+            ) as ptrace,
+            patch.object(osurp, "request_process_stop") as stop,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "wait failed"):
+                osurp.attach_all_threads(object(), 12345)
+        self.assertEqual(
+            [call.args[1] for call in ptrace.call_args_list],
+            [osurp.PTRACE_ATTACH, osurp.PTRACE_DETACH, osurp.PTRACE_DETACH],
+        )
+        stop.assert_not_called()
+
     def test_launch_command_resolution_preserves_argv_without_shell(self):
         argv, cwd = osurp.resolve_launch_command(
             [sys.executable, "-c", "print('hello world')"], Path.cwd()
