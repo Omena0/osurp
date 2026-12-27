@@ -349,9 +349,9 @@ class GenericEngineTests(unittest.TestCase):
             directory = Path(temp)
             self.write_patch(
                 directory,
-                'offset = 8\\nlength = 4\\nvalue_type = "u32"\\n'
-                'fields = ["timestamp_ns", "tid", "ip", "value"]\\n'
-                'max_events = 25\\nip_offset = 0\\nip_length = 16\\n',
+                'offset = 8\nlength = 4\nvalue_type = "u32"\n'
+                'fields = ["timestamp_ns", "tid", "ip", "value"]\n'
+                'max_events = 25\nip_offset = 0\nip_length = 16\n',
                 kind="watch",
             )
             self.assertEqual(self.load(directory)[0].patch_id, "fixture")
@@ -361,7 +361,7 @@ class GenericEngineTests(unittest.TestCase):
             directory = Path(temp)
             self.write_patch(
                 directory,
-                'offset = 0\\nlength = 4\\nvalue_type = "string"\\n',
+                'offset = 0\nlength = 4\nvalue_type = "string"\n',
                 kind="watch",
             )
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -372,7 +372,7 @@ class GenericEngineTests(unittest.TestCase):
             directory = Path(temp)
             self.write_patch(
                 directory,
-                'offset = 0\\nlength = 4\\nip_offset = 0\\n',
+                'offset = 0\nlength = 4\nip_offset = 0\n',
                 kind="watch",
             )
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -401,8 +401,8 @@ class GenericEngineTests(unittest.TestCase):
             directory = Path(temp)
             self.write_patch(
                 directory,
-                'offset = 0\\nlength = 4\\nvalue_type = "u32"\\n'
-                'value_min = 10\\nvalue_max = 100\\nvalue_equals = 42\\n',
+                'offset = 0\nlength = 4\nvalue_type = "u32"\n'
+                'value_min = 10\nvalue_max = 100\nvalue_equals = 42\n',
                 kind="watch",
             )
             self.assertEqual(self.load(directory)[0].patch_id, "fixture")
@@ -412,8 +412,8 @@ class GenericEngineTests(unittest.TestCase):
             directory = Path(temp)
             self.write_patch(
                 directory,
-                'offset = 0\\nlength = 4\\nvalue_type = "u32"\\n'
-                'value_min = 100\\nvalue_max = 10\\n',
+                'offset = 0\nlength = 4\nvalue_type = "u32"\n'
+                'value_min = 100\nvalue_max = 10\n',
                 kind="watch",
             )
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
