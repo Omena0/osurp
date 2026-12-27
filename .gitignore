@@ -3,3 +3,7 @@ prejit/obj/
 prejit/out/
 __pycache__/
 *.pyc
+prejit/native/sdk-cache/
+prejit/native/out/
+prejit/native/tests/bin/
+prejit/native/tests/obj/
