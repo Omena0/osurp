@@ -1985,7 +1985,7 @@ def apply_target_patch(
 
 
 def helper_main(args: list[str]) -> int:
-    if len(args) != 10:
+    if len(args) != 12:
         fail("invalid internal worker arguments")
     pid = int(args[1], 0)
     address = int(args[2], 0)
@@ -2428,6 +2428,15 @@ def main() -> int:
                     str(watched_pid), str(watched_start), session_id,
                     str(debug_manifest), str(debug_output),
                 ]
+                pid_manifest = Path(f"/tmp/osurp-watch-{os.getpid()}-{watched_pid}.jsonl")
+                pid_manifest.write_text(
+                    "\n".join(
+                        json.dumps(entry, separators=(",", ":"))
+                        for entry in entries if entry["pid"] == watched_pid
+                    ) + "\n",
+                    encoding="utf-8",
+                )
+                command[-2] = str(pid_manifest)
                 watcher = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=True,
