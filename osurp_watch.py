@@ -23,6 +23,8 @@ PERF_TYPE_BREAKPOINT = 5
 HW_BREAKPOINT_R = 1
 HW_BREAKPOINT_W = 2
 HW_BREAKPOINT_RW = HW_BREAKPOINT_R | HW_BREAKPOINT_W
+HW_BREAKPOINT_X = 4
+ACCESS_TYPES = (("read", HW_BREAKPOINT_R), ("write", HW_BREAKPOINT_W), ("execute", HW_BREAKPOINT_X))
 PERF_EVENT_IOC_ENABLE = 0x2400
 PERF_EVENT_IOC_DISABLE = 0x2401
 PERF_EVENT_IOC_RESET = 0x2403
@@ -97,7 +99,7 @@ def _chunks(start: int, length: int) -> list[tuple[int, int]]:
     return chunks
 
 
-def _open_event(tid: int, address: int, length: int) -> tuple[int, mmap.mmap]:
+def _open_event(tid: int, address: int, length: int, access: str) -> tuple[int, mmap.mmap]:
     attr = PerfEventAttr()
     attr.type = PERF_TYPE_BREAKPOINT
     attr.size = ctypes.sizeof(PerfEventAttr)
@@ -105,9 +107,9 @@ def _open_event(tid: int, address: int, length: int) -> tuple[int, mmap.mmap]:
     attr.sample_type = SAMPLE_TYPE
     attr.flags = (1 << 0) | (1 << 6)  # disabled, exclude hypervisor; include user- and kernel-mode data accesses
     attr.wakeup_events = 1
-    attr.bp_type = HW_BREAKPOINT_RW
+    attr.bp_type = dict(ACCESS_TYPES)[access]
     attr.config1 = address
-    attr.config2 = length
+    attr.config2 = 1 if access == "execute" else length
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
     fd = int(libc.syscall(298, ctypes.byref(attr), tid, -1, -1, 0))
@@ -179,7 +181,8 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
     if not entries:
         return
 
-    # Merge overlapping/adjacent watched ranges to conserve the four DR slots.
+    # Merge overlapping/adjacent ranges. Hardware debug-register slots are
+    # per target thread (four total), not per watcher process.
     spans = sorted((entry["address"], entry["address"] + entry["length"]) for entry in entries)
     merged: list[list[int]] = []
     for start, end in spans:
@@ -187,25 +190,68 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
             merged[-1][1] = max(merged[-1][1], end)
         else:
             merged.append([start, end])
-    chunks = [chunk for start, end in merged for chunk in _chunks(start, end - start)]
-    if len(chunks) > 4:
-        # Fall back to aligned 8-byte windows. These can cover neighboring
-        # bytes, but event addresses are still filtered against each exact
-        # requested range below. This often saves slots for unaligned patches.
-        wide_chunks = []
-        for start, end in merged:
-            cursor = start & ~7
-            aligned_end = (end + 7) & ~7
-            while cursor < aligned_end:
-                wide_chunks.append((cursor, 8))
-                cursor += 8
-        if len(wide_chunks) < len(chunks):
-            chunks = wide_chunks
-    if len(chunks) > 4:
-        raise RuntimeError(
-            f"{len(chunks)} hardware watchpoint slots are required for {len(entries)} modified/watched ranges; "
-            "x86-64 provides only four per thread. Narrow the watched ranges."
+
+    def overlap_bytes(address: int, length: int) -> int:
+        return sum(max(0, min(end, address + length) - max(start, address)) for start, end in merged)
+
+    # Data breakpoints can cover aligned 8-byte windows. Execute breakpoints
+    # are necessarily one byte, so they cannot cover an entire code range.
+    data_windows = sorted({
+        (cursor, 8)
+        for start, end in merged
+        for cursor in range(start & ~7, end, 8)
+    })
+    if not data_windows:
+        raise RuntimeError("no valid memory ranges were supplied to the watcher")
+
+    anchor = max(data_windows, key=lambda item: (overlap_bytes(*item), -item[0]))
+    anchor_start = max(start for start, end in merged if start < anchor[0] + anchor[1] and end > anchor[0])
+    plan: list[tuple[str, int, int]] = [
+        ("read", anchor[0], anchor[1]),
+        ("write", anchor[0], anchor[1]),
+        ("execute", anchor_start, 1),
+    ]
+
+    # Spend the fourth slot on whichever additional event covers the most
+    # previously-uncovered requested bytes. Never merge read and write events:
+    # Linux cannot tell which kind triggered a combined R/W breakpoint.
+    covered: dict[str, set[int]] = {"read": set(), "write": set(), "execute": set()}
+    for access, address, length in plan:
+        covered[access].update(
+            byte for start, end in merged
+            for byte in range(max(start, address), min(end, address + length))
         )
+    candidates: list[tuple[int, str, int, int]] = []
+    for access in ("read", "write"):
+        for address, length in data_windows:
+            gain = sum(
+                1 for start, end in merged
+                for byte in range(max(start, address), min(end, address + length))
+                if byte not in covered[access]
+            )
+            if gain:
+                candidates.append((gain, access, address, length))
+    for start, end in merged:
+        for address in range(start, end):
+            if address not in covered["execute"]:
+                candidates.append((1, "execute", address, 1))
+    if candidates:
+        _gain, access, address, length = max(
+            candidates, key=lambda item: (item[0], item[1] != "execute", -item[2])
+        )
+        plan.append((access, address, length))
+
+    covered = {"read": set(), "write": set(), "execute": set()}
+    for access, address, length in plan:
+        covered[access].update(
+            byte for start, end in merged
+            for byte in range(max(start, address), min(end, address + length))
+        )
+    total_bytes = sum(end - start for start, end in merged)
+    coverage_summary = {
+        access: {"covered_bytes": len(covered[access]), "total_bytes": total_bytes}
+        for access in ("read", "write", "execute")
+    }
 
     outputs: dict[str, Any] = {}
     counts = {entry["id"]: 0 for entry in entries}
