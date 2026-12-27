@@ -19,7 +19,7 @@ jobs:
         run: python -m py_compile osurp.py
       - name: Validate patch files and config
         run: python osurp.py --validate
-      - name: Verify independent circle/head runtime-type detour
+      - name: Verify hit-circle and moving slider-ball alpha targets
         run: |
           python - <<'PY'
           import tomllib
@@ -29,33 +29,34 @@ jobs:
           patch = tomllib.loads(Path('patches/argon-opacity.patch').read_text())
           parameters = patch['parameters']
           assert 'circle_combo_alpha' in parameters
-          assert 'slider_head_combo_alpha' in parameters
+          assert 'slider_ball_combo_alpha' in parameters
+          assert 'slider_head_combo_alpha' not in parameters
 
-          callback = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
-          assert '<LoadComplete>b__23_1' in callback['method_contains']
-          operation = next(op for op in patch['operations'] if op['id'] == 'independent-circle-head-alpha')
-          assert operation['kind'] == 'relative-detour'
-          assert operation['pattern'] == 'C5 FA 10 5D 2C'
-          assert operation['overwrite'] == 5
-          assert operation['already_pattern_offset'] == 0x5b
+          circle = next(t for t in patch['targets'] if t['id'] == 'circle-colour-callback')
+          ball = next(t for t in patch['targets'] if t['id'] == 'slider-ball-colour-callback')
+          assert 'ArgonMainCirclePiece' in circle['method_contains']
+          assert 'ArgonSliderBall' in ball['method_contains']
 
-          asm_parameters = {
-              'circle_combo_alpha': 0.15,
-              'slider_head_combo_alpha': 0.05,
-              '_drawable_object_offset': 0x318,
-              '_slider_head_method_table': 0x7f1234567890,
-          }
-          assembled = osurp.assemble_x64(operation['asm'], asm_parameters)
+          circle_op = next(op for op in patch['operations'] if op['id'] == 'circle-combo-alpha')
+          assert circle_op['kind'] == 'relative-detour'
+          assert circle_op['pattern'] == 'C5 FA 10 5D 2C'
+          assert circle_op['overwrite'] == 5
+          assembled = osurp.assemble_x64(
+              circle_op['asm'],
+              {'circle_combo_alpha': 0.15},
+          )
           assert assembled.startswith(bytes.fromhex('C5 FA 10 5D 2C'))
           assert len(assembled) < 4096
-          assert b'\x48\xba' in assembled  # movabs rdx, imm64
+
+          ball_dump = next(op for op in patch['operations'] if op['id'] == 'inspect-slider-ball-colour-callback')
+          assert ball_dump['kind'] == 'dump'
+          assert ball_dump['target'] == ball['id']
 
           hook = Path('prejit/StartupHook.cs').read_text()
-          assert 'DrawableSliderHead' in hook
-          assert 'TypeHandle.Value' in hook
-          assert 'GetFieldOffset' in hook
-          assert 'GetUninitializedObject' in hook
-          print('Circle/head alpha branches assemble and use the exact DrawableSliderHead runtime type.')
+          assert 'ArgonSliderBall' in hook
+          assert 'StartsWith("<LoadComplete>b__"' in hook
+          assert 'DrawableSliderHead' not in hook
+          print('The moving Argon slider-ball callback is discovered; circle alpha trampoline assembles.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
