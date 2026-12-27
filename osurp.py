@@ -2578,12 +2578,24 @@ def main() -> int:
                     stream.write(json.dumps(parent_record, separators=(",", ":")) + "\n")
                     stream.flush()
                 try:
+                    # Patch workers may take long enough for sudo's timestamp to
+                    # expire. Refresh credentials here, in the foreground parent
+                    # (which still owns the terminal), never in the detached watcher.
+                    if os.geteuid() != 0:
+                        if not sys.stdin.isatty():
+                            raise RuntimeError(
+                                "memory watcher needs root; rerun OSURP from an interactive terminal "
+                                "or authenticate with 'sudo -v' before launching it"
+                            )
+                        auth = subprocess.run(["sudo", "-v"], check=False)
+                        if auth.returncode != 0:
+                            raise RuntimeError("sudo authentication failed; memory watcher was not started")
                     with watcher_log.open("a", encoding="utf-8") as error_stream:
                         watcher = subprocess.Popen(
                             command, stdin=subprocess.DEVNULL, stdout=error_stream,
                             stderr=error_stream, start_new_session=True,
                         )
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     with debug_output.open("a", encoding="utf-8") as stream:
                         stream.write(json.dumps({
                             "timestamp_ns": time.time_ns(),
