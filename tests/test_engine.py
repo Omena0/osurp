@@ -60,6 +60,16 @@ class GenericEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected an integer"):
             osurp.resolve_parameters(document, {})
 
+    def test_boolean_is_not_accepted_as_float(self):
+        with self.assertRaisesRegex(ValueError, "not a boolean"):
+            osurp.parse_float(True, "test value")
+
+    def test_documented_expect_bytes_field_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(directory, 'expect_bytes = "00"\\n')
+            self.assertEqual(self.load(directory)[0].patch_id, "fixture")
+
     def test_executable_mapping_required_for_method_discovery(self):
         with patch.object(osurp, "process_mappings", return_value=[
             (0x1000, 0x2000, "r--p", "[heap]"),
