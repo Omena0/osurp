@@ -120,4 +120,4 @@ Watchpoints observe writes only. Events are delivered after the store; `value` a
 
 The Linux x86-64 backend uses hardware debug-register watchpoints. It has four slots per thread; adjacent/overlapping ranges are coalesced, but configurations requiring more than four slots fail explicitly. The kernel's perf subsystem must permit hardware breakpoint events.
 
-`--debug` enables automatic watchpoints for every memory range OSURP actually modifies and writes JSONL events to the fixed `osurp-debug.jsonl` file beside `osurp.py`. It can be combined with explicit `watch` operations.
+`--watch-patches` enables automatic watchpoints for every memory range OSURP actually modifies and writes JSONL events to the fixed `osurp-debug.jsonl` file beside `osurp.py`. It can be combined with explicit `watch` operations.
