@@ -1670,7 +1670,7 @@ def build_writes_for_target(
                 "fields": op.get("fields", [
                     "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                     "address", "watch_address", "watch_size", "value_hex",
-                    "value", "access", "watch_id",
+                    "value", "value_type", "access", "watch_id",
                 ]),
                 "value_type": op.get("value_type", "bytes"),
                 "max_events": int(op.get("max_events", 0)),
@@ -1904,7 +1904,7 @@ def apply_target_patch(
                     "fields": [
                         "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                         "address", "watch_address", "watch_size", "value_hex",
-                        "value", "access", "watch_id",
+                        "value", "value_type", "access", "watch_id",
                     ],
                     "value_type": "bytes",
                     "max_events": 0,
