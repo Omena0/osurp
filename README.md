@@ -43,12 +43,14 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
+combo_alpha = 0.15
 slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
+py osurp.py --set argon-opacity.combo_alpha=0.05
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
@@ -71,14 +73,16 @@ py osurp.py --validate
 - The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
   `OsuArgonSkinTransformer.GetDrawableComponent`, and the
   `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback.
-- Both normal hit circles and slider heads use `ArgonMainCirclePiece`.
-  Its accent-colour callback assigns combo colours to the outer fill, outer
-  gradient, inner gradient, inner fill, Kiai container, and flash. The border
-  and number are separate white elements and should remain opaque.
-- The previous constructor-only `outerFill.Alpha` patch was insufficient:
-  it changed one dark fill while leaving the combo-coloured gradients opaque.
-  The current patch dumps the shared colour callback read-only so the colour
-  alpha can be scaled at its common source without touching the white elements.
+- The callback receives the combo colour as a `Color4`. Its alpha channel is
+  read once, then propagated into the outer/inner fills, both gradients, the
+  Kiai container, and flash. The white border and number are not assigned from
+  this callback and remain opaque.
+- OSURP scales that incoming alpha once, before the callback builds any of the
+  combo-coloured layers. Its 5-byte relative detour replays the original
+  `vmovss` load, multiplies `xmm3` by `combo_alpha`, and resumes at the next
+  instruction. The injected code touches no general-purpose register, flags,
+  or stack slot. The relay page is reserved within rel32 range using
+  `MAP_FIXED_NOREPLACE`, so both branches are register-neutral.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -109,11 +113,12 @@ contains:
 | `detour` | Redirect execution to an assembled trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
-Assembly blocks support typed parameter substitution. Detour entry and
-resume jumps use RIP-relative indirect branches and do not clobber a general-
-purpose register. The injected assembly must still preserve any registers and
-stack state it modifies and respect the ABI. The Argon constructor stub uses
-only `xmm0` and flags; it does not touch a GPR or the stack.
+Assembly blocks support typed parameter substitution. Absolute detours use
+RIP-relative indirect jumps; relative detours use 5-byte `jmp rel32` branches
+to a trampoline allocated inside the signed 32-bit reach. Neither jump
+clobbers a general-purpose register. Injected assembly must still preserve
+registers and stack state it modifies and respect the ABI. The Argon alpha
+stub only modifies `xmm3` and does not touch flags or stack memory.
 
 See `patches/argon-opacity.patch` for a complete example.
 
