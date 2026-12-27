@@ -54,6 +54,7 @@ target = "circle-piece-constructor"
 kind = "detour"
 pattern = "45 84 FF 40 0F 95 C7 40 0F B6 FF C5 F8 57 C0 C5 FA 2A C7"
 overwrite = 19
+already_pattern = "FF 25 00 00 00 00 ?? ?? ?? ?? ?? ?? ?? ??"
 asm = """
     test r15b, r15b
     jnz .Lcircle_alpha
