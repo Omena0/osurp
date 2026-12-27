@@ -873,12 +873,6 @@ def process_start_time(pid: int) -> int:
     return int(fields[19])
 
 
-def process_is_stopped(pid: int) -> bool:
-    """Return whether the process was already in a job-control stop."""
-    fields = process_stat_fields(pid)
-    return bool(fields and fields[0] in {"T", "t"})
-
-
 def verify_process_identity(pid: int, expected_start_time: int, expected_session: str) -> None:
     if process_start_time(pid) != expected_start_time:
         raise ProcessLookupError(f"PID {pid} was reused after target discovery")
@@ -1178,7 +1172,6 @@ def detach_all(
 
 
 def attach_all_threads(libc, pid: int) -> list[int]:
-    was_stopped = process_is_stopped(pid)
     attached: list[int] = []
     attached_set: set[int] = set()
     stable = 0
@@ -1214,21 +1207,24 @@ def attach_all_threads(libc, pid: int) -> list[int]:
     except Exception as original_error:
         detach_errors = detach_all(libc, attached, pid=pid)
         if detach_errors:
-            # No memory transaction has started, but do not leave a partially
-            # traced process. Stop it, retry with SIGSTOP overriding queued
-            # signals, and resume only after every TID is detached.
-            detach_errors.extend(request_process_stop(libc, pid, attached))
-            retry_errors = detach_all(libc, attached, signal_to_deliver=signal.SIGSTOP, pid=pid)
+            # No memory transaction has started. Retry transient detach errors
+            # before stopping the process; a successful retry must leave a
+            # previously running target running.
+            retry_errors = detach_all(libc, attached, pid=pid)
             if retry_errors:
-                details = "; ".join(detach_errors + retry_errors)
-                raise RuntimeError(f"failed to detach partially attached target threads; target left stopped: {details}") from original_error
-            if not was_stopped:
-                try:
-                    os.kill(pid, signal.SIGCONT)
-                except ProcessLookupError:
-                    raise original_error
-                except OSError as resume_error:
-                    raise RuntimeError(f"threads detached, but could not resume target after attach cleanup: {resume_error}") from original_error
+                stop_errors = request_process_stop(libc, pid, attached)
+                final_errors = detach_all(
+                    libc, attached, signal_to_deliver=signal.SIGSTOP, pid=pid
+                )
+                if final_errors:
+                    details = "; ".join(detach_errors + retry_errors + stop_errors + final_errors)
+                    raise RuntimeError(
+                        f"failed to detach partially attached target threads; target left stopped: {details}"
+                    ) from original_error
+                details = "; ".join(detach_errors + retry_errors + stop_errors)
+                raise RuntimeError(
+                    f"attach cleanup required a process stop; target left stopped: {details}"
+                ) from original_error
         raise
 
 

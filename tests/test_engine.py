@@ -194,7 +194,6 @@ class GenericEngineTests(unittest.TestCase):
 
     def test_attach_tracks_tid_before_wait_completes(self):
         with (
-            patch.object(osurp, "process_is_stopped", return_value=False),
             patch.object(osurp, "list_tids", return_value={12345}),
             patch.object(osurp, "wait_for_stop", side_effect=RuntimeError("wait failed")),
             patch.object(osurp, "ptrace_call") as ptrace,
