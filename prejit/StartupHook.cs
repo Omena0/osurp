@@ -8,7 +8,6 @@ public static class StartupHook
 {
     private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> prepared = new();
 
-    private static int drawableAlphaPrepared;
     private static int osuRulesetPrepared;
     private static int patcherWaitStarted;
 
@@ -47,18 +46,6 @@ public static class StartupHook
                 Volatile.Write(ref osuRulesetPrepared, 1);
             }
 
-            Type? drawableType = assembly.GetType("osu.Framework.Graphics.Drawable", throwOnError: false);
-            if (drawableType != null)
-            {
-                MethodInfo? alphaGetter = drawableType.GetMethod(
-                    "get_Alpha",
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-                if (alphaGetter != null)
-                {
-                    Prepare(alphaGetter, "osu.Framework.Graphics.Drawable.get_Alpha");
-                    Volatile.Write(ref drawableAlphaPrepared, 1);
-                }
-            }
         }
         catch (Exception ex)
         {
@@ -73,7 +60,7 @@ public static class StartupHook
         if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") != "1")
             return;
 
-        if (Volatile.Read(ref drawableAlphaPrepared) == 0 || Volatile.Read(ref osuRulesetPrepared) == 0)
+        if (Volatile.Read(ref osuRulesetPrepared) == 0)
             return;
 
         if (Interlocked.CompareExchange(ref patcherWaitStarted, 1, 0) != 0)
@@ -121,28 +108,20 @@ public static class StartupHook
 
         if (circleType != null)
         {
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static |
-                                       BindingFlags.Public | BindingFlags.NonPublic |
-                                       BindingFlags.DeclaredOnly;
+            ConstructorInfo? constructor = circleType.GetConstructor(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null,
+                types: new[] { typeof(bool) },
+                modifiers: null);
 
-            foreach (MethodInfo method in circleType.GetMethods(flags))
-            {
-                if (!method.Name.StartsWith("<LoadComplete>b__", StringComparison.Ordinal))
-                    continue;
-
-                ParameterInfo[] parameters = method.GetParameters();
-                if (parameters.Length != 1)
-                    continue;
-
-                Type parameterType = parameters[0].ParameterType;
-                if (!parameterType.IsGenericType ||
-                    parameterType.GetGenericTypeDefinition().FullName != "osu.Framework.Bindables.ValueChangedEvent`1")
-                    continue;
-
-                Type colourType = parameterType.GetGenericArguments()[0];
-                if (colourType.FullName == "osuTK.Graphics.Color4")
-                    Prepare(method, "ArgonMainCirclePiece." + method.Name);
-            }
+            if (constructor != null)
+                Prepare(constructor, "ArgonMainCirclePiece::.ctor(bool)");
+            else
+                Log("ArgonMainCirclePiece(bool) constructor was not found");
+        }
+        else
+        {
+            Log("ArgonMainCirclePiece type was not found");
         }
 
         Type? transformerType = assembly.GetType(
@@ -156,7 +135,7 @@ public static class StartupHook
             Prepare(transformer, "OsuArgonSkinTransformer.GetDrawableComponent");
     }
 
-    private static void Prepare(MethodInfo method, string label)
+    private static void Prepare(MethodBase method, string label)
     {
         if (prepared.ContainsKey(method.MethodHandle))
             return;
