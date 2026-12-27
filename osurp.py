@@ -1621,7 +1621,12 @@ def main() -> int:
         print(f"[pre-jit] {startup_hook}")
         print(f"[profiler] {native_profiler} ({PROFILER_CLSID})")
         print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets")
-        app = subprocess.Popen(argv, cwd=str(working_directory), env=env)
+        try:
+            app = subprocess.Popen(argv, cwd=str(working_directory), env=env)
+        except OSError as exc:
+            if plan_file is not None:
+                plan_file.unlink(missing_ok=True)
+            fail(f"could not launch target command: {exc}")
         print(f"[process] launcher PID {app.pid}")
 
     print("[watch] Each JIT target is discovered and patched independently.")
@@ -1667,10 +1672,24 @@ def main() -> int:
             if startup_ready_marker.is_file():
                 startup_gate_ready_pids.add(pid)
                 startup_gate_ready_at.setdefault(pid, now)
+                readiness = startup_ready_marker.read_text(errors="replace").strip()
+                if readiness.startswith("partial:"):
+                    print(
+                        f"[error] startup pre-JIT preparation was incomplete for PID {pid}; "
+                        f"see /tmp/osurp-prejit-{pid}.log",
+                        file=sys.stderr,
+                    )
+                    failed = True
         if not pending:
             break
 
-        entries = find_target_entries(session_id, started_ns, targets_for_lookup)
+        try:
+            entries = find_target_entries(session_id, started_ns, targets_for_lookup)
+        except RuntimeError as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            failed = True
+            pending.clear()
+            break
         resolved_entries.update(entries)
 
         for key, (patch, target) in list(pending.items()):
