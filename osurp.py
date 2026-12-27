@@ -60,6 +60,7 @@ MAP_ANONYMOUS = 0x20
 MAP_FIXED_NOREPLACE = 0x100000
 WORD_SIZE = ctypes.sizeof(ctypes.c_long)
 WORD_MASK = (1 << (WORD_SIZE * 8)) - 1
+PENDING_SIGNALS: dict[int, int] = {}
 
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):(f32bits|f32|u32|i32|u64|hex)\}")
 
@@ -71,6 +72,20 @@ def fail(message: str, code: int = 1) -> NoReturn:
 
 def f32_bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def require_int(value: Any, label: str, *, minimum: int | None = None) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{label}: expected an integer")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{label}: must be at least {minimum}")
+    return value
+
+
+def reject_unknown_fields(table: dict[str, Any], allowed: set[str], label: str) -> None:
+    unknown = set(table) - allowed
+    if unknown:
+        raise ValueError(f"{label}: unknown field(s): {', '.join(sorted(unknown))}")
 
 
 def parse_float(value: Any, label: str) -> float:
@@ -168,9 +183,11 @@ def resolve_parameters(patch: dict[str, Any], overrides: dict[str, str]) -> dict
                 raise ValueError(f"parameter {name!r} must be between {low} and {high}")
             result[name] = value
         elif kind == "int":
-            value = int(raw, 0) if isinstance(raw, str) else int(raw)
-            low = int(spec.get("min", -(1 << 31)))
-            high = int(spec.get("max", (1 << 31) - 1))
+            value = int(raw, 0) if isinstance(raw, str) else require_int(raw, f"parameter {name!r}")
+            low = require_int(spec.get("min", -(1 << 31)), f"parameter {name!r} min")
+            high = require_int(spec.get("max", (1 << 31) - 1), f"parameter {name!r} max")
+            if low > high:
+                raise ValueError(f"parameter {name!r} has invalid bounds [{low}, {high}]")
             if not low <= value <= high:
                 raise ValueError(f"parameter {name!r} must be between {low} and {high}")
             result[name] = value
@@ -223,9 +240,12 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             raw_document = path.read_bytes()
             document = tomllib.loads(raw_document.decode("utf-8"))
             content_sha256 = hashlib.sha256(raw_document).hexdigest()
+            reject_unknown_fields(document, {"patch", "parameters", "targets", "operations"}, "patch document")
             meta = document.get("patch")
             if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not meta["id"]:
                 raise ValueError("[patch].id must be a non-empty string")
+            reject_unknown_fields(meta, {"id", "name", "version", "format", "enabled", "author", "description"}, "[patch]")
+            require_int(meta.get("format", 1), "[patch].format", minimum=1)
             if not isinstance(meta.get("enabled", True), bool):
                 raise ValueError("[patch].enabled must be a boolean")
             if meta["id"] in seen:
@@ -300,9 +320,13 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(f"target {target['id']!r}: requires contains duplicate IDs")
                 if target["id"] in dependencies:
                     raise ValueError(f"target {target['id']!r} cannot require itself")
-                minimum_size = int(target.get("min_size", 1))
-                if minimum_size < 1:
-                    raise ValueError(f"target {target['id']!r}: min_size must be positive")
+                reject_unknown_fields(
+                    target,
+                    {"id", "source", "method", "method_contains", "method_regex", "selection",
+                     "requires", "min_size", "discovery_only", "prejit"},
+                    f"target {target['id']!r}",
+                )
+                minimum_size = require_int(target.get("min_size", 1), f"target {target['id']!r} min_size", minimum=1)
                 if "discovery_only" in target and not isinstance(target["discovery_only"], bool):
                     raise ValueError(f"target {target['id']!r}: discovery_only must be boolean")
                 missing_dependencies = set(dependencies) - target_ids
@@ -323,6 +347,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         raise ValueError(
                             f"target {target['id']!r}: each prejit entry needs assembly, type, and method strings"
                         )
+                    reject_unknown_fields(spec, {"assembly", "type", "method", "kind", "parameter_types"}, f"target {target['id']!r} prejit entry")
                     if spec.get("kind", "method") not in {"method", "constructor"}:
                         raise ValueError(f"target {target['id']!r}: prejit kind must be 'method' or 'constructor'")
                     parameter_types = spec.get("parameter_types")
@@ -353,6 +378,10 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             parameters = document.get("parameters", {})
             if not isinstance(parameters, dict):
                 raise ValueError("[parameters] must contain named tables")
+            for parameter_name, spec in parameters.items():
+                if not isinstance(parameter_name, str) or not parameter_name or not isinstance(spec, dict):
+                    raise ValueError("each [parameters.NAME] entry must be a named table")
+                reject_unknown_fields(spec, {"type", "default", "min", "max", "description"}, f"parameter {parameter_name!r}")
             default_parameters = resolve_parameters(document, {})
 
             supported_operations = {
@@ -388,7 +417,23 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(
                         f"operation {operation.get('id')!r}: missing required field(s): {', '.join(missing)}"
                     )
-                matches = int(operation.get("matches", 1))
+                operation_fields = {
+                    "detour": {"pattern", "overwrite", "asm"},
+                    "relative-detour": {"pattern", "overwrite", "asm"},
+                    "rip-float": {"pattern", "value", "displacement_offset", "instruction_size", "expect"},
+                    "rip-int": {"pattern", "value", "displacement_offset", "instruction_size", "width", "signed", "expect"},
+                    "replace": {"pattern", "bytes"}, "nop": {"pattern", "length"},
+                    "write": {"offset", "bytes", "expect_bytes"},
+                    "float": {"offset", "value", "expect_bytes"},
+                    "fill": {"offset", "length", "byte", "expect_bytes"},
+                    "dump": {"offset", "length"},
+                }
+                reject_unknown_fields(
+                    operation,
+                    {"id", "target", "kind", "matches", "already_pattern", "already_pattern_offset"} | operation_fields[kind],
+                    f"operation {operation.get('id')!r}",
+                )
+                matches = require_int(operation.get("matches", 1), f"operation {operation['id']!r} matches", minimum=1)
                 if matches < 1:
                     raise ValueError(f"operation {operation.get('id')!r}: matches must be positive")
                 pattern_bytes = None
@@ -400,7 +445,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     parse_pattern(operation["already_pattern"])
 
                 if kind in {"detour", "relative-detour"}:
-                    overwrite = int(operation["overwrite"])
+                    overwrite = require_int(operation["overwrite"], f"operation {operation['id']!r} overwrite", minimum=1)
                     minimum_overwrite = len(absolute_jump(0)) if kind == "detour" else 5
                     if overwrite < minimum_overwrite:
                         raise ValueError(
@@ -429,22 +474,21 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     f32_bits(value)
 
                 elif kind == "fill":
-                    if int(operation["length"]) <= 0:
-                        raise ValueError(f"operation {operation['id']!r}: length must be positive")
-                    fill_byte = int(operation.get("byte", 0x90))
+                    require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
+                    fill_byte = require_int(operation.get("byte", 0x90), f"operation {operation['id']!r} byte")
                     if not 0 <= fill_byte <= 0xFF:
                         raise ValueError(f"operation {operation['id']!r}: byte must be between 0 and 255")
 
                 elif kind == "nop":
-                    length = int(operation.get("length", len(pattern_bytes or b"")))
+                    length = require_int(operation.get("length", len(pattern_bytes or b"")), f"operation {operation['id']!r} length", minimum=1)
                     if length <= 0 or pattern_bytes is None or length > len(pattern_bytes):
                         raise ValueError(
                             f"operation {operation['id']!r}: NOP length must be positive and covered by its signature"
                         )
 
                 elif kind in {"rip-float", "rip-int"}:
-                    displacement_offset = int(operation.get("displacement_offset", 4))
-                    instruction_size = int(operation.get("instruction_size", 8))
+                    displacement_offset = require_int(operation.get("displacement_offset", 4), f"operation {operation['id']!r} displacement_offset", minimum=0)
+                    instruction_size = require_int(operation.get("instruction_size", 8), f"operation {operation['id']!r} instruction_size", minimum=1)
                     if (
                         displacement_offset < 0
                         or instruction_size < displacement_offset + 4
@@ -459,14 +503,33 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     if kind == "rip-float":
                         f32_bits(parse_float(value, f"operation {operation['id']!r} value"))
                     else:
-                        width = int(operation.get("width", 4))
+                        width = require_int(operation.get("width", 4), f"operation {operation['id']!r} width")
                         if width not in {1, 2, 4, 8}:
                             raise ValueError(f"operation {operation['id']!r}: width must be 1, 2, 4, or 8")
-                        parsed_integer = int(value, 0) if isinstance(value, str) else int(value)
-                        parsed_integer.to_bytes(width, "little", signed=bool(operation.get("signed", False)))
+                        parsed_integer = int(value, 0) if isinstance(value, str) else require_int(value, f"operation {operation['id']!r} value")
+                        signed = operation.get("signed", False)
+                        if not isinstance(signed, bool):
+                            raise ValueError(f"operation {operation['id']!r}: signed must be a boolean")
+                        parsed_integer.to_bytes(width, "little", signed=signed)
 
-                if "expect" in operation and not isinstance(operation["expect"], list):
-                    raise ValueError(f"operation {operation['id']!r}: expect must be an array")
+                if "expect" in operation and (
+                    not isinstance(operation["expect"], list)
+                    or not all(type(value) in (int, float) and math.isfinite(value) for value in operation["expect"])
+                ):
+                    raise ValueError(f"operation {operation['id']!r}: expect must be an array of finite numbers")
+                if "already_pattern_offset" in operation:
+                    require_int(operation["already_pattern_offset"], f"operation {operation['id']!r} already_pattern_offset")
+                if "expect_bytes" in operation:
+                    if not isinstance(operation["expect_bytes"], str):
+                        raise ValueError(f"operation {operation['id']!r}: expect_bytes must be a hex string")
+                    try:
+                        bytes.fromhex(operation["expect_bytes"])
+                    except ValueError as exc:
+                        raise ValueError(f"operation {operation['id']!r}: invalid expect_bytes: {exc}") from exc
+                if kind in {"write", "float", "fill"} or (kind == "dump" and "offset" in operation):
+                    require_int(operation["offset"], f"operation {operation['id']!r} offset")
+                if kind == "dump" and "length" in operation:
+                    require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
             unknown_config = set(patch_config) - {"enabled"} - set(parameters)
             if unknown_config:
                 raise ValueError(f"unknown config parameter(s): {', '.join(sorted(unknown_config))}")
@@ -761,6 +824,26 @@ def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
     return result
 
 
+def process_start_time(pid: int) -> int:
+    """Return Linux /proc starttime, robust to spaces and parentheses in comm."""
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    closing = stat.rfind(")")
+    if closing < 0:
+        raise RuntimeError(f"malformed /proc/{pid}/stat")
+    fields = stat[closing + 2:].split()
+    if len(fields) <= 19:
+        raise RuntimeError(f"incomplete /proc/{pid}/stat")
+    return int(fields[19])
+
+
+def verify_process_identity(pid: int, expected_start_time: int, expected_session: str) -> None:
+    if process_start_time(pid) != expected_start_time:
+        raise ProcessLookupError(f"PID {pid} was reused after target discovery")
+    actual_session = read_process_environment(pid).get("OSURP_SESSION_ID")
+    if not expected_session or actual_session != expected_session:
+        raise PermissionError(f"PID {pid} does not belong to the expected OSURP session")
+
+
 def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
     mappings: list[tuple[int, int, str, str]] = []
     for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
@@ -778,7 +861,7 @@ def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
 def address_is_mapped(pid: int, address: int, size: int = 1) -> bool:
     try:
         for start, end, perms, _ in process_mappings(pid):
-            if "r" in perms and start <= address and address + size <= end:
+            if "r" in perms and "x" in perms and start <= address and address + size <= end:
                 return True
     except OSError:
         return False
@@ -956,14 +1039,18 @@ def list_tids(pid: int) -> set[int]:
         return set()
 
 
-def detach_all(libc, tids: list[int], signal_to_deliver: int = 0) -> None:
-    """Detach every traced thread, optionally delivering one signal on resume."""
+def detach_all(libc, tids: list[int], signal_to_deliver: int | None = None) -> list[str]:
+    """Detach every traced thread and report failures to the caller."""
+    errors: list[str] = []
     for tid in reversed(tids):
+        deliver = PENDING_SIGNALS.get(tid, 0) if signal_to_deliver is None else signal_to_deliver
         try:
-            ptrace_call(libc, PTRACE_DETACH, tid, data=signal_to_deliver)
+            ptrace_call(libc, PTRACE_DETACH, tid, data=deliver)
+            PENDING_SIGNALS.pop(tid, None)
         except OSError as exc:
             if exc.errno not in (errno.ESRCH, errno.ECHILD):
-                print(f"[warning] detach TID {tid}: {exc}", file=sys.stderr)
+                errors.append(f"TID {tid}: {exc}")
+    return errors
 
 
 def attach_all_threads(libc, pid: int) -> list[int]:
@@ -997,8 +1084,16 @@ def attach_all_threads(libc, pid: int) -> list[int]:
                 stable = 0
             time.sleep(0.02)
         raise TimeoutError("could not stop all target threads within 15 seconds")
-    except Exception:
-        detach_all(libc, attached)
+    except Exception as original_error:
+        detach_errors = detach_all(libc, attached)
+        if detach_errors:
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                pass
+            retry_errors = detach_all(libc, attached)
+            details = "; ".join(detach_errors + retry_errors)
+            raise RuntimeError(f"failed to detach partially attached target threads: {details}") from original_error
         raise
 
 
@@ -1052,9 +1147,10 @@ def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tupl
         ptrace_call(libc, PTRACE_SINGLESTEP, tid)
         stop_signal = wait_for_stop(tid)
         if stop_signal != signal.SIGTRAP:
+            PENDING_SIGNALS[tid] = stop_signal
             raise RuntimeError(
-                f"remote syscall single-step stopped with {signal.Signals(stop_signal).name}, "
-                "expected SIGTRAP"
+                f"remote syscall single-step was interrupted by "
+                f"{signal.Signals(stop_signal).name}; signal will be redelivered"
             )
         after = UserRegsStruct()
         ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(after))
@@ -1130,8 +1226,8 @@ def relative_jump(source: int, destination: int) -> bytes:
 
 
 def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
-    if shutil.which("as") is None or shutil.which("objcopy") is None:
-        raise RuntimeError("GNU binutils (as and objcopy) are required for .patch asm blocks")
+    if any(shutil.which(tool) is None for tool in ("as", "objcopy", "objdump")):
+        raise RuntimeError("GNU binutils (as, objcopy, and objdump) are required for .patch asm blocks")
     rendered = render_template(source, parameters)
     wrapper = ".intel_syntax noprefix\n.text\n.global osurp_patch_entry\nosurp_patch_entry:\n" + rendered + "\n"
     with tempfile.TemporaryDirectory(prefix="osurp-asm-") as temp_dir:
@@ -1140,6 +1236,17 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
         binary_path = Path(temp_dir) / "patch.bin"
         source_path.write_text(wrapper, encoding="utf-8")
         subprocess.run(["as", "--64", "-o", str(object_path), str(source_path)], check=True, capture_output=True, text=True)
+        relocations = subprocess.run(
+            ["objdump", "-r", str(object_path)], check=True, capture_output=True, text=True
+        ).stdout
+        unresolved = [
+            line.strip() for line in relocations.splitlines()
+            if len(line.split()) >= 2
+            and re.fullmatch(r"[0-9a-fA-F]+", line.split()[0])
+            and line.split()[1].startswith("R_X86_64_")
+        ]
+        if unresolved:
+            raise ValueError("assembly contains unresolved relocations: " + "; ".join(unresolved))
         subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(object_path), str(binary_path)], check=True, capture_output=True, text=True)
         return binary_path.read_bytes()
 
@@ -1520,8 +1627,11 @@ def build_writes_for_target(
     return writes
 
 
-def apply_target_patch(pid: int, target_address: int, target_size: int,
-                        operations: list[dict[str, Any]], parameters: dict[str, Any]) -> None:
+def apply_target_patch(
+    pid: int, target_address: int, target_size: int,
+    operations: list[dict[str, Any]], parameters: dict[str, Any],
+    expected_start_time: int, expected_session: str,
+) -> None:
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
     if os.geteuid() != 0:
@@ -1537,6 +1647,9 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
     rollback_incomplete = False
     safe_to_resume = True
     try:
+        # Recheck after ptrace attachment to close the PID-reuse window between
+        # the worker's initial identity check and the actual memory transaction.
+        verify_process_identity(pid, expected_start_time, expected_session)
         tid = pid if pid in tids else tids[0]
         syscall_address = find_vdso_syscall(libc, tid, pid)
         writes = build_writes_for_target(
@@ -1626,18 +1739,31 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
                         file=sys.stderr,
                     )
         if safe_to_resume:
-            detach_all(libc, tids)
-        else:
+            detach_errors = detach_all(libc, tids)
+            if detach_errors:
+                safe_to_resume = False
+                print("[critical] one or more threads could not be detached: " + "; ".join(detach_errors), file=sys.stderr)
+
+        if not safe_to_resume:
+            # SIGSTOP is process-wide, including threads detached earlier in cleanup.
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                print(f"[critical] could not stop target PID {pid}: {exc}", file=sys.stderr)
             print(
-                "[critical] target left stopped with SIGSTOP because rollback or page protections "
-                "could not be verified; inspect or terminate it before sending SIGCONT",
+                "[critical] target must remain stopped because rollback, page protections, "
+                "or ptrace detachment could not be verified",
                 file=sys.stderr,
             )
-            detach_all(libc, tids, signal_to_deliver=signal.SIGSTOP)
+            detach_errors = detach_all(libc, tids)
+            if detach_errors:
+                print("[critical] ptrace detach still failed: " + "; ".join(detach_errors), file=sys.stderr)
 
 
 def helper_main(args: list[str]) -> int:
-    if len(args) != 8:
+    if len(args) != 10:
         fail("invalid internal worker arguments")
     pid = int(args[1], 0)
     address = int(args[2], 0)
@@ -1646,19 +1772,22 @@ def helper_main(args: list[str]) -> int:
     target_id = args[5]
     params = tomllib.loads(args[6])
     expected_digest = args[7]
+    expected_start_time = int(args[8], 0)
+    expected_session = args[9]
+    verify_process_identity(pid, expected_start_time, expected_session)
     raw_document = patch_path.read_bytes()
     actual_digest = hashlib.sha256(raw_document).hexdigest()
     if actual_digest != expected_digest:
         fail("patch file changed after validation; refusing to execute an unvalidated patch")
     doc = tomllib.loads(raw_document.decode("utf-8"))
     ops = [op for op in doc.get("operations", []) if op.get("target") == target_id]
-    apply_target_patch(pid, address, size, ops, params)
+    apply_target_patch(pid, address, size, ops, params, expected_start_time, expected_session)
     return 0
 
 
 def run_privileged_patch(
     pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
-    extra_parameters: dict[str, Any] | None = None,
+    session_id: str, extra_parameters: dict[str, Any] | None = None,
 ) -> int:
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
     all_parameters = dict(patch.parameters)
@@ -1674,9 +1803,14 @@ def run_privileged_patch(
         pairs.append(f"{key} = {rendered}")
     params_toml = "\n".join(pairs)
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    try:
+        expected_start_time = process_start_time(pid)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"[stale] target PID {pid} exited before worker launch: {exc}", file=sys.stderr)
+        return 1
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
                         str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
-                        params_toml, patch.content_sha256]
+                        params_toml, patch.content_sha256, str(expected_start_time), session_id]
     return subprocess.run(command, text=True).returncode
 
 
@@ -1715,8 +1849,25 @@ def main() -> int:
     config_path = args.config.expanduser().resolve()
     config = load_config(config_path)
     general = config.get("general", {})
+    try:
+        reject_unknown_fields(config, {"general", "patches"}, "config")
+    except ValueError as exc:
+        fail(str(exc))
     if not isinstance(general, dict):
         fail("[general] in osurp.toml must be a table")
+    try:
+        reject_unknown_fields(general, {"command", "working_directory", "patch_dir", "timeout", "poll_interval", "startup_gate_timeout"}, "[general]")
+        for field in ("timeout", "startup_gate_timeout"):
+            if field in general:
+                require_int(general[field], f"[general].{field}", minimum=1)
+        if "poll_interval" in general and (
+            type(general["poll_interval"]) not in (int, float)
+            or not math.isfinite(general["poll_interval"])
+            or general["poll_interval"] <= 0
+        ):
+            raise ValueError("[general].poll_interval must be finite and positive")
+    except ValueError as exc:
+        fail(str(exc))
 
     overrides: dict[str, str] = {}
     for item in args.set:
@@ -1754,8 +1905,8 @@ def main() -> int:
         if args.startup_gate_timeout is not None
         else int(general.get("startup_gate_timeout", STARTUP_GATE_TIMEOUT))
     )
-    if timeout <= 0 or poll_interval <= 0:
-        fail("timeout and poll interval must be positive")
+    if timeout <= 0 or not math.isfinite(poll_interval) or poll_interval <= 0:
+        fail("timeout and poll interval must be finite and positive")
     if not 1 <= startup_gate_timeout <= 585:
         fail("startup_gate_timeout must be between 1 and 585 seconds")
 
@@ -1937,7 +2088,7 @@ def main() -> int:
 
             print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
             print(f"         {method_name}")
-            rc = run_privileged_patch(pid, address, size, patch, target["id"], extra_parameters)
+            rc = run_privileged_patch(pid, address, size, patch, target["id"], session_id, extra_parameters)
             if rc == 0:
                 done.add(key)
                 del pending[key]
