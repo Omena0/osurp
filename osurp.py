@@ -1517,7 +1517,7 @@ def build_writes_for_target(
 
 def apply_target_patch(pid: int, target_address: int, target_size: int,
                         operations: list[dict[str, Any]], parameters: dict[str, Any]) -> None:
-    if platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
+    if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
     if os.geteuid() != 0:
         raise RuntimeError("internal patch worker must run as root")
@@ -1674,6 +1674,9 @@ See the documentation and patches/ for complete examples.
 
 
 def main() -> int:
+    if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
+        fail("OSURP currently supports Linux x86_64 only")
+
     parser = argparse.ArgumentParser(description="Discover JIT methods and apply declarative runtime patches")
     parser.add_argument("--version", action="version", version=f"OSURP {VERSION}")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="OSURP TOML config file")
