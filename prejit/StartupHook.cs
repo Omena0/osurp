@@ -2,69 +2,236 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Threading;
 
 public static class StartupHook
 {
-    private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> prepared = new();
+    private sealed class PreJitSpec
+    {
+        public string Assembly { get; set; } = "";
+        public string Type { get; set; } = "";
+        public string Method { get; set; } = "";
+        public string Kind { get; set; } = "method";
+        public string[] ParameterTypes { get; set; } = Array.Empty<string>();
+    }
 
-    private static int osuRulesetPrepared;
+    private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> preparedMethods = new();
+    private static readonly ConcurrentDictionary<string, byte> preparingAssemblies = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte> completedAssemblies = new(StringComparer.Ordinal);
+    private static IReadOnlyDictionary<string, PreJitSpec[]> plan =
+        new Dictionary<string, PreJitSpec[]>(StringComparer.Ordinal);
+
     private static int patcherWaitStarted;
+    private static bool planHadErrors;
 
     public static void Initialize()
     {
-        if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") == "1")
-        {
-            string prefix = markerPrefix();
-            try
-            {
-                File.Delete(prefix + ".ready");
-                File.Delete(prefix + ".release");
-            }
-            catch (Exception ex)
-            {
-                Log("could not clear startup-gate markers: " + ex.Message);
-            }
-        }
-
+        LoadPlan();
         AppDomain.CurrentDomain.AssemblyLoad += (_, args) => TryPrepare(args.LoadedAssembly);
 
         foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
             TryPrepare(assembly);
 
-        WaitForPatcherIfReady();
-        Log("startup hook installed; waiting for osu! ruleset assemblies");
+        TryEnterStartupGate();
+        Log($"startup hook installed; {plan.Sum(group => group.Value.Length)} pre-JIT target(s) configured");
+    }
+
+    private static void LoadPlan()
+    {
+        string? path = Environment.GetEnvironmentVariable("OSURP_PREJIT_PLAN");
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            plan = new Dictionary<string, PreJitSpec[]>(StringComparer.Ordinal);
+            return;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(path);
+            PreJitSpec[] entries = JsonSerializer.Deserialize<PreJitSpec[]>(
+                json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
+            ) ?? Array.Empty<PreJitSpec>();
+
+            foreach (PreJitSpec entry in entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Assembly) ||
+                    string.IsNullOrWhiteSpace(entry.Type) ||
+                    string.IsNullOrWhiteSpace(entry.Method) ||
+                    entry.Kind is not ("method" or "constructor"))
+                    throw new InvalidDataException("A pre-JIT entry has missing or invalid fields.");
+            }
+
+            plan = entries
+                .GroupBy(entry => entry.Assembly, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+            Log($"loaded {entries.Length} pre-JIT target(s) from {path}");
+        }
+        catch (Exception ex)
+        {
+            planHadErrors = true;
+            plan = new Dictionary<string, PreJitSpec[]>(StringComparer.Ordinal);
+            Log("could not load pre-JIT plan: " + ex);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception ex)
+            {
+                Log("could not remove pre-JIT plan: " + ex.Message);
+            }
+        }
     }
 
     private static void TryPrepare(Assembly assembly)
     {
+        string? assemblyName;
         try
         {
-            string? assemblyName = assembly.GetName().Name;
-            if (assemblyName == "osu.Game.Rulesets.Osu")
-            {
-                PrepareOsuRuleset(assembly);
-                Volatile.Write(ref osuRulesetPrepared, 1);
-            }
-
+            assemblyName = assembly.GetName().Name;
         }
         catch (Exception ex)
         {
-            Log("assembly inspection failed for " + assembly.GetName().Name + ": " + ex);
+            Log("could not inspect loaded assembly: " + ex.Message);
+            return;
         }
 
-        WaitForPatcherIfReady();
-    }
+        if (assemblyName is null || !plan.TryGetValue(assemblyName, out PreJitSpec[]? entries))
+        {
+            TryEnterStartupGate();
+            return;
+        }
 
-    private static void WaitForPatcherIfReady()
-    {
-        if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") != "1")
+        if (!preparingAssemblies.TryAdd(assemblyName, 0))
             return;
 
-        if (Volatile.Read(ref osuRulesetPrepared) == 0)
+        bool succeeded = true;
+        foreach (PreJitSpec entry in entries)
+            succeeded &= Prepare(assembly, entry);
+
+        if (!succeeded)
+            planHadErrors = true;
+
+        completedAssemblies.TryAdd(assemblyName, 0);
+        Log($"pre-JIT preparation for {assemblyName}: {(succeeded ? "complete" : "partial")}");
+        TryEnterStartupGate();
+    }
+
+    private static bool Prepare(Assembly assembly, PreJitSpec entry)
+    {
+        try
+        {
+            Type? targetType = assembly.GetType(entry.Type, throwOnError: false, ignoreCase: false);
+            if (targetType is null)
+            {
+                Log($"pre-JIT type not found: {entry.Assembly}!{entry.Type}");
+                return false;
+            }
+
+            BindingFlags flags = BindingFlags.Instance | BindingFlags.Static |
+                                 BindingFlags.Public | BindingFlags.NonPublic |
+                                 BindingFlags.DeclaredOnly;
+
+            Type[] parameterTypes = new Type[entry.ParameterTypes.Length];
+            for (int i = 0; i < entry.ParameterTypes.Length; i++)
+            {
+                Type? parameterType = ResolveType(entry.ParameterTypes[i], assembly);
+                if (parameterType is null)
+                {
+                    Log($"pre-JIT parameter type not found: {entry.ParameterTypes[i]}");
+                    return false;
+                }
+                parameterTypes[i] = parameterType;
+            }
+
+            MethodBase[] candidates;
+            if (entry.Kind == "constructor")
+            {
+                candidates = targetType.GetConstructors(flags)
+                    .Where(method => method.Name == entry.Method)
+                    .Where(method => entry.ParameterTypes.Length == 0 ||
+                                     ParametersMatch(method.GetParameters(), parameterTypes))
+                    .Cast<MethodBase>()
+                    .ToArray();
+            }
+            else
+            {
+                candidates = targetType.GetMethods(flags)
+                    .Where(method => method.Name == entry.Method)
+                    .Where(method => entry.ParameterTypes.Length == 0 ||
+                                     ParametersMatch(method.GetParameters(), parameterTypes))
+                    .Cast<MethodBase>()
+                    .ToArray();
+            }
+
+            if (candidates.Length != 1)
+            {
+                Log($"pre-JIT expected one match for {entry.Type}.{entry.Method}, found {candidates.Length}");
+                return false;
+            }
+
+            MethodBase target = candidates[0];
+            if (preparedMethods.TryAdd(target.MethodHandle, 0))
+            {
+                RuntimeHelpers.PrepareMethod(target.MethodHandle);
+                Log($"pre-JIT compiled {entry.Type}.{entry.Method}");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"could not pre-JIT {entry.Type}.{entry.Method}: {ex}");
+            return false;
+        }
+    }
+
+    private static Type? ResolveType(string name, Assembly context)
+    {
+        Type? resolved = context.GetType(name, throwOnError: false, ignoreCase: false)
+                        ?? Type.GetType(name, throwOnError: false);
+        if (resolved is not null)
+            return resolved;
+
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            resolved = assembly.GetType(name, throwOnError: false, ignoreCase: false);
+            if (resolved is not null)
+                return resolved;
+        }
+        return null;
+    }
+
+    private static bool ParametersMatch(ParameterInfo[] actual, Type[] expected)
+    {
+        if (actual.Length != expected.Length)
+            return false;
+
+        for (int i = 0; i < actual.Length; i++)
+        {
+            if (actual[i].ParameterType != expected[i])
+                return false;
+        }
+        return true;
+    }
+
+    private static void TryEnterStartupGate()
+    {
+        if (plan.Keys.Any(assembly => !completedAssemblies.ContainsKey(assembly)))
             return;
 
         if (Interlocked.CompareExchange(ref patcherWaitStarted, 1, 0) != 0)
+            return;
+
+        WaitForPatcher();
+    }
+
+    private static void WaitForPatcher()
+    {
+        if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") != "1")
             return;
 
         string prefix = markerPrefix();
@@ -73,11 +240,11 @@ public static class StartupHook
 
         try
         {
-            File.WriteAllText(readyPath, DateTimeOffset.UtcNow.ToString("O"));
-            Log("all requested JIT methods prepared; waiting for OSURP to install patches");
+            File.WriteAllText(readyPath, planHadErrors ? "partial: pre-JIT preparation failed" : "complete");
+            Log("pre-JIT plan resolved; waiting for OSURP to install patches");
 
             int timeoutSeconds = 30;
-            string configuredTimeout = Environment.GetEnvironmentVariable(
+            string? configuredTimeout = Environment.GetEnvironmentVariable(
                 "OSURP_STARTUP_GATE_TIMEOUT_SECONDS");
             if (int.TryParse(configuredTimeout, out int parsedTimeout))
                 timeoutSeconds = Math.Clamp(parsedTimeout, 1, 600);
@@ -101,102 +268,6 @@ public static class StartupHook
     private static string markerPrefix() =>
         Path.Combine(Path.GetTempPath(), "osurp-prejit-" + Environment.ProcessId);
 
-    private static void PrepareOsuRuleset(Assembly assembly)
-    {
-        Type? circleType = assembly.GetType(
-            "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonMainCirclePiece",
-            throwOnError: false);
-
-        if (circleType != null)
-        {
-            ConstructorInfo? constructor = circleType.GetConstructor(
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                binder: null,
-                types: new[] { typeof(bool) },
-                modifiers: null);
-
-            if (constructor != null)
-                Prepare(constructor, "ArgonMainCirclePiece::.ctor(bool)");
-            else
-                Log("ArgonMainCirclePiece(bool) constructor was not found");
-
-            MethodInfo? colourCallback = circleType.GetMethod(
-                "<LoadComplete>b__23_1",
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (colourCallback != null)
-                Prepare(colourCallback, "ArgonMainCirclePiece.<LoadComplete>b__23_1");
-            else
-                Log("ArgonMainCirclePiece accent-colour callback was not found");
-        }
-        else
-        {
-            Log("ArgonMainCirclePiece type was not found");
-        }
-
-        Type? sliderBallType = assembly.GetType(
-            "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonSliderBall",
-            throwOnError: false);
-
-        if (sliderBallType != null)
-        {
-            int callbackCount = 0;
-            const BindingFlags callbackFlags = BindingFlags.Instance | BindingFlags.Static |
-                                               BindingFlags.Public | BindingFlags.NonPublic |
-                                               BindingFlags.DeclaredOnly;
-
-            foreach (MethodInfo method in sliderBallType.GetMethods(callbackFlags))
-            {
-                if (!method.Name.StartsWith("<LoadComplete>b__", StringComparison.Ordinal))
-                    continue;
-
-                Prepare(method, "ArgonSliderBall." + method.Name);
-                callbackCount++;
-            }
-
-            if (callbackCount == 0)
-                Log("ArgonSliderBall LoadComplete colour callback was not found");
-        }
-        else
-        {
-            Log("ArgonSliderBall type was not found");
-        }
-
-        Type? transformerType = assembly.GetType(
-            "osu.Game.Rulesets.Osu.Skinning.Argon.OsuArgonSkinTransformer",
-            throwOnError: false);
-
-        MethodInfo? transformer = transformerType?.GetMethod(
-            "GetDrawableComponent",
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-        if (transformer != null)
-            Prepare(transformer, "OsuArgonSkinTransformer.GetDrawableComponent");
-    }
-
-    private static void Prepare(MethodBase method, string label)
-    {
-        if (prepared.ContainsKey(method.MethodHandle))
-            return;
-
-        try
-        {
-            RuntimeHelpers.PrepareMethod(method.MethodHandle);
-            prepared.TryAdd(method.MethodHandle, 0);
-            try
-            {
-                IntPtr entryPoint = method.MethodHandle.GetFunctionPointer();
-                Log($"pre-JIT compiled {label}; entrypoint=0x{entryPoint.ToInt64():x}");
-            }
-            catch (Exception ex)
-            {
-                Log("pre-JIT compiled " + label + "; entrypoint unavailable: " + ex.Message);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log("could not pre-JIT " + label + ": " + ex.GetType().Name + ": " + ex.Message);
-        }
-    }
-
     private static void Log(string message)
     {
         try
@@ -206,7 +277,7 @@ public static class StartupHook
         }
         catch
         {
-            // Diagnostics must never prevent osu! from starting.
+            // Diagnostics must never prevent the target runtime from starting.
         }
     }
 }
