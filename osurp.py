@@ -2117,7 +2117,7 @@ def main() -> int:
     parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
     parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
-    parser.add_argument("--debug", action="store_true", help="watch every memory range modified by patches and log writes to osurp-debug.jsonl")
+    parser.add_argument("--watch-patches", action="store_true", help="watch every memory range modified by patches and log writes to osurp-debug.jsonl")
     parser.add_argument("--timeout", type=int, help="seconds to wait for JIT targets")
     parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
     parser.add_argument(
@@ -2168,7 +2168,7 @@ def main() -> int:
         print(f"Validated {len(patches)} patch file(s). No process launched or attached.")
         return 0
 
-    monitor_enabled = args.debug or any(
+    monitor_enabled = args.watch_patches or any(
         operation.get("kind") == "watch"
         for patch in patches for operation in patch.document["operations"]
     )
@@ -2380,7 +2380,7 @@ def main() -> int:
             print(f"         {method_name}")
             rc = run_privileged_patch(
                 pid, address, size, patch, target["id"], session_id,
-                discovered_start_time, extra_parameters, debug_manifest, args.debug,
+                discovered_start_time, extra_parameters, debug_manifest, args.watch_patches,
             )
             if rc == 0:
                 done.add(key)
@@ -2458,7 +2458,7 @@ def main() -> int:
         pids = sorted({entry["pid"] for entry in entries})
         if pids:
             debug_output = Path(__file__).resolve().with_name("osurp-debug.jsonl")
-            if args.debug:
+            if args.watch_patches:
                 debug_output.write_text("", encoding="utf-8")
             else:
                 debug_output.touch(exist_ok=True)
