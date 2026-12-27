@@ -74,6 +74,20 @@ def f32_bits(value: float) -> int:
     return struct.unpack("<I", struct.pack("<f", value))[0]
 
 
+def require_int(value: Any, label: str, *, minimum: int | None = None) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{label}: expected an integer")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{label}: must be at least {minimum}")
+    return value
+
+
+def reject_unknown_fields(table: dict[str, Any], allowed: set[str], label: str) -> None:
+    unknown = set(table) - allowed
+    if unknown:
+        raise ValueError(f"{label}: unknown field(s): {', '.join(sorted(unknown))}")
+
+
 def parse_float(value: Any, label: str) -> float:
     """Parse any finite float; parameter-specific bounds belong to the patch schema."""
     try:
@@ -169,9 +183,11 @@ def resolve_parameters(patch: dict[str, Any], overrides: dict[str, str]) -> dict
                 raise ValueError(f"parameter {name!r} must be between {low} and {high}")
             result[name] = value
         elif kind == "int":
-            value = int(raw, 0) if isinstance(raw, str) else int(raw)
-            low = int(spec.get("min", -(1 << 31)))
-            high = int(spec.get("max", (1 << 31) - 1))
+            value = int(raw, 0) if isinstance(raw, str) else require_int(raw, f"parameter {name!r}")
+            low = require_int(spec.get("min", -(1 << 31)), f"parameter {name!r} min")
+            high = require_int(spec.get("max", (1 << 31) - 1), f"parameter {name!r} max")
+            if low > high:
+                raise ValueError(f"parameter {name!r} has invalid bounds [{low}, {high}]")
             if not low <= value <= high:
                 raise ValueError(f"parameter {name!r} must be between {low} and {high}")
             result[name] = value
@@ -224,9 +240,12 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             raw_document = path.read_bytes()
             document = tomllib.loads(raw_document.decode("utf-8"))
             content_sha256 = hashlib.sha256(raw_document).hexdigest()
+            reject_unknown_fields(document, {"patch", "parameters", "targets", "operations"}, "patch document")
             meta = document.get("patch")
             if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not meta["id"]:
                 raise ValueError("[patch].id must be a non-empty string")
+            reject_unknown_fields(meta, {"id", "name", "version", "format", "enabled", "author", "description"}, "[patch]")
+            require_int(meta.get("format", 1), "[patch].format", minimum=1)
             if not isinstance(meta.get("enabled", True), bool):
                 raise ValueError("[patch].enabled must be a boolean")
             if meta["id"] in seen:
@@ -301,9 +320,13 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(f"target {target['id']!r}: requires contains duplicate IDs")
                 if target["id"] in dependencies:
                     raise ValueError(f"target {target['id']!r} cannot require itself")
-                minimum_size = int(target.get("min_size", 1))
-                if minimum_size < 1:
-                    raise ValueError(f"target {target['id']!r}: min_size must be positive")
+                reject_unknown_fields(
+                    target,
+                    {"id", "source", "method", "method_contains", "method_regex", "selection",
+                     "requires", "min_size", "discovery_only", "prejit"},
+                    f"target {target['id']!r}",
+                )
+                minimum_size = require_int(target.get("min_size", 1), f"target {target['id']!r} min_size", minimum=1)
                 if "discovery_only" in target and not isinstance(target["discovery_only"], bool):
                     raise ValueError(f"target {target['id']!r}: discovery_only must be boolean")
                 missing_dependencies = set(dependencies) - target_ids
@@ -324,6 +347,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         raise ValueError(
                             f"target {target['id']!r}: each prejit entry needs assembly, type, and method strings"
                         )
+                    reject_unknown_fields(spec, {"assembly", "type", "method", "kind", "parameter_types"}, f"target {target['id']!r} prejit entry")
                     if spec.get("kind", "method") not in {"method", "constructor"}:
                         raise ValueError(f"target {target['id']!r}: prejit kind must be 'method' or 'constructor'")
                     parameter_types = spec.get("parameter_types")
@@ -354,6 +378,10 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             parameters = document.get("parameters", {})
             if not isinstance(parameters, dict):
                 raise ValueError("[parameters] must contain named tables")
+            for parameter_name, spec in parameters.items():
+                if not isinstance(parameter_name, str) or not parameter_name or not isinstance(spec, dict):
+                    raise ValueError("each [parameters.NAME] entry must be a named table")
+                reject_unknown_fields(spec, {"type", "default", "min", "max", "description"}, f"parameter {parameter_name!r}")
             default_parameters = resolve_parameters(document, {})
 
             supported_operations = {
@@ -389,7 +417,21 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(
                         f"operation {operation.get('id')!r}: missing required field(s): {', '.join(missing)}"
                     )
-                matches = int(operation.get("matches", 1))
+                operation_fields = {
+                    "detour": {"pattern", "overwrite", "asm"},
+                    "relative-detour": {"pattern", "overwrite", "asm"},
+                    "rip-float": {"pattern", "value", "displacement_offset", "instruction_size", "expect"},
+                    "rip-int": {"pattern", "value", "displacement_offset", "instruction_size", "width", "signed", "expect"},
+                    "replace": {"pattern", "bytes"}, "nop": {"pattern", "length"},
+                    "write": {"offset", "bytes"}, "float": {"offset", "value"},
+                    "fill": {"offset", "length", "byte"}, "dump": {"offset", "length"},
+                }
+                reject_unknown_fields(
+                    operation,
+                    {"id", "target", "kind", "matches", "already_pattern", "already_pattern_offset"} | operation_fields[kind],
+                    f"operation {operation.get('id')!r}",
+                )
+                matches = require_int(operation.get("matches", 1), f"operation {operation['id']!r} matches", minimum=1)
                 if matches < 1:
                     raise ValueError(f"operation {operation.get('id')!r}: matches must be positive")
                 pattern_bytes = None
@@ -401,7 +443,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     parse_pattern(operation["already_pattern"])
 
                 if kind in {"detour", "relative-detour"}:
-                    overwrite = int(operation["overwrite"])
+                    overwrite = require_int(operation["overwrite"], f"operation {operation['id']!r} overwrite", minimum=1)
                     minimum_overwrite = len(absolute_jump(0)) if kind == "detour" else 5
                     if overwrite < minimum_overwrite:
                         raise ValueError(
@@ -430,22 +472,21 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     f32_bits(value)
 
                 elif kind == "fill":
-                    if int(operation["length"]) <= 0:
-                        raise ValueError(f"operation {operation['id']!r}: length must be positive")
-                    fill_byte = int(operation.get("byte", 0x90))
+                    require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
+                    fill_byte = require_int(operation.get("byte", 0x90), f"operation {operation['id']!r} byte")
                     if not 0 <= fill_byte <= 0xFF:
                         raise ValueError(f"operation {operation['id']!r}: byte must be between 0 and 255")
 
                 elif kind == "nop":
-                    length = int(operation.get("length", len(pattern_bytes or b"")))
+                    length = require_int(operation.get("length", len(pattern_bytes or b"")), f"operation {operation['id']!r} length", minimum=1)
                     if length <= 0 or pattern_bytes is None or length > len(pattern_bytes):
                         raise ValueError(
                             f"operation {operation['id']!r}: NOP length must be positive and covered by its signature"
                         )
 
                 elif kind in {"rip-float", "rip-int"}:
-                    displacement_offset = int(operation.get("displacement_offset", 4))
-                    instruction_size = int(operation.get("instruction_size", 8))
+                    displacement_offset = require_int(operation.get("displacement_offset", 4), f"operation {operation['id']!r} displacement_offset", minimum=0)
+                    instruction_size = require_int(operation.get("instruction_size", 8), f"operation {operation['id']!r} instruction_size", minimum=1)
                     if (
                         displacement_offset < 0
                         or instruction_size < displacement_offset + 4
@@ -460,14 +501,26 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     if kind == "rip-float":
                         f32_bits(parse_float(value, f"operation {operation['id']!r} value"))
                     else:
-                        width = int(operation.get("width", 4))
+                        width = require_int(operation.get("width", 4), f"operation {operation['id']!r} width")
                         if width not in {1, 2, 4, 8}:
                             raise ValueError(f"operation {operation['id']!r}: width must be 1, 2, 4, or 8")
-                        parsed_integer = int(value, 0) if isinstance(value, str) else int(value)
-                        parsed_integer.to_bytes(width, "little", signed=bool(operation.get("signed", False)))
+                        parsed_integer = int(value, 0) if isinstance(value, str) else require_int(value, f"operation {operation['id']!r} value")
+                        signed = operation.get("signed", False)
+                        if not isinstance(signed, bool):
+                            raise ValueError(f"operation {operation['id']!r}: signed must be a boolean")
+                        parsed_integer.to_bytes(width, "little", signed=signed)
 
-                if "expect" in operation and not isinstance(operation["expect"], list):
-                    raise ValueError(f"operation {operation['id']!r}: expect must be an array")
+                if "expect" in operation and (
+                    not isinstance(operation["expect"], list)
+                    or not all(type(value) in (int, float) and math.isfinite(value) for value in operation["expect"])
+                ):
+                    raise ValueError(f"operation {operation['id']!r}: expect must be an array of finite numbers")
+                if "already_pattern_offset" in operation:
+                    require_int(operation["already_pattern_offset"], f"operation {operation['id']!r} already_pattern_offset")
+                if kind in {"write", "float", "fill"} or (kind == "dump" and "offset" in operation):
+                    require_int(operation["offset"], f"operation {operation['id']!r} offset")
+                if kind == "dump" and "length" in operation:
+                    require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
             unknown_config = set(patch_config) - {"enabled"} - set(parameters)
             if unknown_config:
                 raise ValueError(f"unknown config parameter(s): {', '.join(sorted(unknown_config))}")
@@ -1767,8 +1820,25 @@ def main() -> int:
     config_path = args.config.expanduser().resolve()
     config = load_config(config_path)
     general = config.get("general", {})
+    try:
+        reject_unknown_fields(config, {"general", "patches"}, "config")
+    except ValueError as exc:
+        fail(str(exc))
     if not isinstance(general, dict):
         fail("[general] in osurp.toml must be a table")
+    try:
+        reject_unknown_fields(general, {"command", "working_directory", "patch_dir", "timeout", "poll_interval", "startup_gate_timeout"}, "[general]")
+        for field in ("timeout", "startup_gate_timeout"):
+            if field in general:
+                require_int(general[field], f"[general].{field}", minimum=1)
+        if "poll_interval" in general and (
+            type(general["poll_interval"]) not in (int, float)
+            or not math.isfinite(general["poll_interval"])
+            or general["poll_interval"] <= 0
+        ):
+            raise ValueError("[general].poll_interval must be finite and positive")
+    except ValueError as exc:
+        fail(str(exc))
 
     overrides: dict[str, str] = {}
     for item in args.set:

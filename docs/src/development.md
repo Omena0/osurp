@@ -46,4 +46,4 @@ CI additionally checks Python syntax, patch/config validation, generic launch an
 
 ## Documentation and deployment
 
-The docs site is built from docs/src/ by the Omena0/fr-docs GitHub Action in .github/workflows/pages.yml. Do not commit generated docs/site/ output; the action builds and deploys it.
+The docs site is built from docs/src/ by the Omena0/fr-docs GitHub Action in .github/workflows/pages.yml. The workflow deploys the generated site and commits docs/site/ after a successful build. Keep generated output committed: fr-docs uses repository history for version navigation.
