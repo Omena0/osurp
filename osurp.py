@@ -1618,8 +1618,11 @@ def build_writes_for_target(
     return writes
 
 
-def apply_target_patch(pid: int, target_address: int, target_size: int,
-                        operations: list[dict[str, Any]], parameters: dict[str, Any]) -> None:
+def apply_target_patch(
+    pid: int, target_address: int, target_size: int,
+    operations: list[dict[str, Any]], parameters: dict[str, Any],
+    expected_start_time: int, expected_session: str,
+) -> None:
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
     if os.geteuid() != 0:
@@ -1627,6 +1630,9 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
 
     libc = get_libc()
     tids = attach_all_threads(libc, pid)
+    # Recheck after ptrace attachment to close the PID-reuse window between
+    # the worker's initial identity check and the actual memory transaction.
+    verify_process_identity(pid, expected_start_time, expected_session)
     allocations: list[tuple[int, int]] = []
     changed_pages: list[tuple[int, int]] = []
     applied: list[PlannedWrite] = []
@@ -1766,7 +1772,7 @@ def helper_main(args: list[str]) -> int:
         fail("patch file changed after validation; refusing to execute an unvalidated patch")
     doc = tomllib.loads(raw_document.decode("utf-8"))
     ops = [op for op in doc.get("operations", []) if op.get("target") == target_id]
-    apply_target_patch(pid, address, size, ops, params)
+    apply_target_patch(pid, address, size, ops, params, expected_start_time, expected_session)
     return 0
 
 
@@ -1788,7 +1794,11 @@ def run_privileged_patch(
         pairs.append(f"{key} = {rendered}")
     params_toml = "\n".join(pairs)
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    expected_start_time = process_start_time(pid)
+    try:
+        expected_start_time = process_start_time(pid)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"[stale] target PID {pid} exited before worker launch: {exc}", file=sys.stderr)
+        return 1
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
                         str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
                         params_toml, patch.content_sha256, str(expected_start_time), session_id]
