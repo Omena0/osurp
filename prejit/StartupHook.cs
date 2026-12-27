@@ -15,7 +15,7 @@ public static class StartupHook
         public string Method { get; set; } = "";
         public string Kind { get; set; } = "method";
         [JsonPropertyName("parameter_types")]
-        public string[] ParameterTypes { get; set; } = Array.Empty<string>();
+        public string[]? ParameterTypes { get; set; }
     }
 
     private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> preparedMethods = new();
@@ -138,24 +138,26 @@ public static class StartupHook
                                  BindingFlags.Public | BindingFlags.NonPublic |
                                  BindingFlags.DeclaredOnly;
 
-            Type[] parameterTypes = new Type[entry.ParameterTypes.Length];
-            for (int i = 0; i < entry.ParameterTypes.Length; i++)
+            string[] parameterTypeNames = entry.ParameterTypes ?? Array.Empty<string>();
+            Type[] parameterTypes = new Type[parameterTypeNames.Length];
+            for (int i = 0; i < parameterTypeNames.Length; i++)
             {
-                Type? parameterType = ResolveType(entry.ParameterTypes[i], assembly);
+                Type? parameterType = ResolveType(parameterTypeNames[i], assembly);
                 if (parameterType is null)
                 {
-                    Log($"pre-JIT parameter type not found: {entry.ParameterTypes[i]}");
+                    Log($"pre-JIT parameter type not found: {parameterTypeNames[i]}");
                     return false;
                 }
                 parameterTypes[i] = parameterType;
             }
+            bool matchParameters = entry.ParameterTypes is not null;
 
             MethodBase[] candidates;
             if (entry.Kind == "constructor")
             {
                 candidates = targetType.GetConstructors(flags)
                     .Where(method => method.Name == entry.Method)
-                    .Where(method => entry.ParameterTypes.Length == 0 ||
+                    .Where(method => !matchParameters ||
                                      ParametersMatch(method.GetParameters(), parameterTypes))
                     .Cast<MethodBase>()
                     .ToArray();
@@ -164,7 +166,7 @@ public static class StartupHook
             {
                 candidates = targetType.GetMethods(flags)
                     .Where(method => method.Name == entry.Method)
-                    .Where(method => entry.ParameterTypes.Length == 0 ||
+                    .Where(method => !matchParameters ||
                                      ParametersMatch(method.GetParameters(), parameterTypes))
                     .Cast<MethodBase>()
                     .ToArray();
