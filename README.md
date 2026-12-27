@@ -43,15 +43,12 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-circle_alpha = 0.30
-slider_head_alpha = 0.10
 slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.slider_head_alpha=0.05
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
@@ -71,18 +68,17 @@ py osurp.py --validate
   CoreCLR profiling API to replace that getter's IL with `return true` in
   memory, before it is JIT-compiled. This makes the normal
   `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
-- The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)` and
-  `OsuArgonSkinTransformer.GetDrawableComponent`. The constructor's boolean is
-  the authoritative discriminator: the transformer passes `true` for
-  `HitCircle` and `false` for `SliderHeadHitCircle`.
-- Argon uses the same `ArgonMainCirclePiece` drawable for both components,
-  but constructs it with distinct values: `true` for `HitCircle`, and
-  `false` for `SliderHeadHitCircle`. The constructor applies that value to
-  `outerFill.Alpha`. OSURP patches this exact assignment, selecting the
-  configured `circle_alpha` or `slider_head_alpha` independently.
-- The previous colour-callback detour and its register/SIMD save sequence are
-  gone. The constructor stub only reads the bool, loads one embedded float
-  constant into `xmm0`, and leaves the original Alpha setter call intact.
+- The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
+  `OsuArgonSkinTransformer.GetDrawableComponent`, and the
+  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback.
+- Both normal hit circles and slider heads use `ArgonMainCirclePiece`.
+  Its accent-colour callback assigns combo colours to the outer fill, outer
+  gradient, inner gradient, inner fill, Kiai container, and flash. The border
+  and number are separate white elements and should remain opaque.
+- The previous constructor-only `outerFill.Alpha` patch was insufficient:
+  it changed one dark fill while leaving the combo-coloured gradients opaque.
+  The current patch dumps the shared colour callback read-only so the colour
+  alpha can be scaled at its common source without touching the white elements.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
