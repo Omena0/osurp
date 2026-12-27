@@ -198,7 +198,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failed = True
             else:
                 print(f"[watch] monitor PID {watcher.pid}; log: {output}; diagnostics: {watcher_log}")
-            pid_manifest.unlink(missing_ok=True)
         else:
             print("[debug] no memory ranges were modified or explicitly watched")
         debug_manifest.unlink(missing_ok=True)

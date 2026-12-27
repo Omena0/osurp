@@ -82,9 +82,9 @@ class GenericEngineTests(unittest.TestCase):
             nested.mkdir(parents=True)
             second = nested / "second.patch"
             second.write_text(
-                '[patch]\\nid = "second"\\nformat = 1\\n'
-                '[[targets]]\\nid = "entry"\\nmethod = "Fixture.Method"\\n'
-                '[[operations]]\\nid = "write-one"\\ntarget = "entry"\\nkind = "write"\\noffset = 0\\nbytes = "90"\\n',
+                '[patch]\nid = "second"\nformat = 1\n'
+                '[[targets]]\nid = "entry"\nmethod = "Fixture.Method"\n'
+                '[[operations]]\nid = "write-one"\ntarget = "entry"\nkind = "write"\noffset = 0\nbytes = "90"\n',
                 encoding="utf-8",
             )
             patches = osurp.load_patches([direct, collection], {}, None)
