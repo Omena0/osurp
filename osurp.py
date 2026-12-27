@@ -1677,7 +1677,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Discover JIT methods and apply declarative runtime patches")
     parser.add_argument("--version", action="version", version=f"OSURP {VERSION}")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="OSURP TOML config file")
-    parser.add_argument("--launch", nargs="+", metavar="ARG", help="command and arguments to launch instead of general.command")
+    parser.add_argument("--launch", metavar="COMMAND", help="shell-quoted command line to launch instead of general.command")
     parser.add_argument("--cwd", type=Path, help="working directory for the launched command")
     parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
