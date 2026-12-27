@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <iterator>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -134,7 +135,7 @@ public:
     HRESULT STDMETHODCALLTYPE AssemblyUnloadStarted(AssemblyID assemblyId) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE AssemblyUnloadFinished(AssemblyID assemblyId, HRESULT hrStatus) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ModuleLoadStarted(ModuleID moduleId) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ModuleLoadFinished(ModuleID moduleId, HRESULT hrStatus) override { return S_OK; }
+
     HRESULT STDMETHODCALLTYPE ModuleUnloadStarted(ModuleID moduleId) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ModuleUnloadFinished(ModuleID moduleId, HRESULT hrStatus) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ModuleAttachedToAssembly(ModuleID moduleId, AssemblyID AssemblyId) override { return S_OK; }
@@ -300,18 +301,18 @@ private:
 
         Log("found CoreLib module: System.Private.CoreLib.dll");
 
-        IUnknown* metadataUnknown = nullptr;
+        IMetaDataImport* metadata = nullptr;
         hr = info_->GetModuleMetaData(
-            moduleId, ofRead, IID_IMetaDataImport, &metadataUnknown);
-        if (FAILED(hr) || metadataUnknown == nullptr)
+            moduleId, ofRead, IID_IMetaDataImport,
+            reinterpret_cast<IUnknown**>(&metadata));
+        if (FAILED(hr) || metadata == nullptr)
         {
             Log("ERROR: GetModuleMetaData(IMetaDataImport) failed: 0x%08x",
                 static_cast<unsigned int>(hr));
             return;
         }
 
-        auto* metadata = static_cast<IMetaDataImport*>(metadataUnknown);
-        mdTypeDef providerType = mdTypeDefNil;
+        mdTypeDef providerType = 0;
         hr = metadata->FindTypeDefByName(
             u"System.StartupHookProvider", mdTokenNil, &providerType);
         if (FAILED(hr))
@@ -325,7 +326,7 @@ private:
         HCORENUM methodEnumerator = nullptr;
         mdMethodDef methods[32]{};
         ULONG fetched = 0;
-        mdMethodDef targetMethod = mdMethodDefNil;
+        mdMethodDef targetMethod = 0;
         bool signatureValid = false;
 
         do
@@ -346,7 +347,7 @@ private:
                 ULONG signatureSize = 0;
                 ULONG rva = 0;
                 DWORD implementationFlags = 0;
-                mdTypeDef declaringType = mdTypeDefNil;
+                mdTypeDef declaringType = 0;
 
                 hr = metadata->GetMethodProps(
                     methods[i], &declaringType, methodName,
@@ -377,7 +378,7 @@ private:
         if (methodEnumerator != nullptr)
             metadata->CloseEnum(methodEnumerator);
 
-        if (targetMethod == mdMethodDefNil)
+        if (targetMethod == 0)
         {
             Log("ERROR: System.StartupHookProvider.get_IsSupported was not found");
             metadata->Release();
@@ -474,9 +475,7 @@ public:
         auto* profiler = new (std::nothrow) OsurpProfiler();
         if (profiler == nullptr)
             return E_OUTOFMEMORY;
-        const HRESULT hr = profiler->QueryInterface(riid, ppvObject);
-        profiler->Release();
-        return hr;
+        return profiler->QueryInterface(riid, ppvObject);
     }
 
     HRESULT STDMETHODCALLTYPE LockServer(BOOL) override
