@@ -489,11 +489,11 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     fields = operation.get("fields", [
                         "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                         "address", "watch_address", "watch_size", "value_hex",
-                        "value", "access", "watch_id",
+                        "value", "value_type", "access", "watch_id",
                     ])
                     if not isinstance(fields, list) or not fields or not all(field in {
                         "timestamp_ns", "perf_time_ns", "pid", "tid", "ip", "address",
-                        "watch_address", "watch_size", "value_hex", "value", "access", "watch_id",
+                        "watch_address", "watch_size", "value_hex", "value", "value_type", "access", "watch_id",
                     } for field in fields):
                         raise ValueError(f"operation {operation['id']!r}: fields contains an unsupported field")
                     if len(set(fields)) != len(fields):
