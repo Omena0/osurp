@@ -40,7 +40,11 @@ public static class StartupHook
     {
         try
         {
-            if (assembly.GetName().Name == "osu.Game.Rulesets.Osu")
+            string? assemblyName = assembly.GetName().Name;
+            if (assemblyName == "osu.Framework")
+                PrepareFramework(assembly);
+
+            if (assemblyName == "osu.Game.Rulesets.Osu")
             {
                 PrepareOsuRuleset(assembly);
                 Volatile.Write(ref osuRulesetPrepared, 1);
@@ -99,6 +103,22 @@ public static class StartupHook
 
     private static string markerPrefix() =>
         Path.Combine(Path.GetTempPath(), "osurp-prejit-" + Environment.ProcessId);
+
+    private static void PrepareFramework(Assembly assembly)
+    {
+        Type? drawableType = assembly.GetType(
+            "osu.Framework.Graphics.Drawable",
+            throwOnError: false);
+
+        MethodInfo? alphaGetter = drawableType?.GetProperty(
+            "Alpha",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetMethod;
+
+        if (alphaGetter != null)
+            Prepare(alphaGetter, "Drawable.get_Alpha");
+        else
+            Log("Drawable.Alpha getter was not found");
+    }
 
     private static void PrepareOsuRuleset(Assembly assembly)
     {
