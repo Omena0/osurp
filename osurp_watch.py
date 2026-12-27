@@ -246,7 +246,11 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
 
     total_bytes = sum(end - start for start, end in merged)
     coverage_summary = {
-        access: {"covered_bytes": covered_bytes(access), "total_bytes": total_bytes}
+        access: (
+            {"watched_addresses": covered_bytes(access), "total_addresses": total_bytes}
+            if access == "execute"
+            else {"covered_bytes": covered_bytes(access), "total_bytes": total_bytes}
+        )
         for access in ("read", "write", "execute")
     }
 
@@ -283,8 +287,14 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
             watch_plan=[{"access": a, "address": f"0x{x:x}", "size": n} for a, x, n in plan],
             coverage=coverage_summary,
         )
-        print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(plan)}/4 slots; coverage " +
-              ", ".join(f"{a}={v['covered_bytes']}/{v['total_bytes']}" for a, v in coverage_summary.items()))
+        print(
+            f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(plan)}/4 slots; coverage " +
+            ", ".join(
+                f"{a}={v['watched_addresses']}/{v['total_addresses']} addresses"
+                if a == "execute" else f"{a}={v['covered_bytes']}/{v['total_bytes']} bytes"
+                for a, v in coverage_summary.items()
+            )
+        )
         next_scan = 0.0
         while True:
             if _start_time(pid) != expected_start:
