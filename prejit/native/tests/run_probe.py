@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 PROFILER = ROOT / "prejit/native/out/libOSURP.Profiler.so"
 HOOK = ROOT / "prejit/out/OSURP.PreJit.dll"
 PROBE = ROOT / "prejit/native/tests/bin/Release/net10.0/ProfilerProbe.dll"
