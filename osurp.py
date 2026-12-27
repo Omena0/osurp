@@ -1782,7 +1782,8 @@ def build_writes_for_target(
                             "fields": [
                                 "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                                 "address", "watch_address", "watch_size", "value_hex",
-                                "value", "value_type", "access", "watch_id",
+                                "value", "value_after_hex", "value_after", "value_snapshot_hex",
+                                "value_snapshot", "value_type", "access", "watch_id",
                             ],
                             "value_type": "bytes",
                             "max_events": 0,
