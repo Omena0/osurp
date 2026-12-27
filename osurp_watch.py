@@ -263,7 +263,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         if key not in outputs:
             outputs[key] = output.open("a", encoding="utf-8", buffering=1)
 
-    events: dict[int, tuple[int, int, int, mmap.mmap]] = {}
+    events: dict[int, tuple[int, int, int, str, mmap.mmap]] = {}
     poller = select.poll()
     active_tids: set[int] = set()
     startup_logged = False
@@ -281,8 +281,13 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         outputs[str(output.resolve())].write(json.dumps(selected, separators=(",", ":"), allow_nan=False) + "\n")
 
     try:
-        status("watcher_starting", watch_ranges=len(entries), hardware_slots=len(chunks))
-        print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(chunks)}/4 hardware slots")
+        status(
+            "watcher_starting", watch_ranges=len(entries), hardware_slots=len(plan),
+            watch_plan=[{"access": a, "address": f"0x{x:x}", "size": n} for a, x, n in plan],
+            coverage=coverage_summary,
+        )
+        print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(plan)}/4 slots; coverage " +
+              ", ".join(f"{a}={v['covered_bytes']}/{v['total_bytes']}" for a, v in coverage_summary.items()))
         next_scan = 0.0
         while True:
             if _start_time(pid) != expected_start:
@@ -293,10 +298,10 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                 for tid in sorted(current - active_tids):
                     opened = []
                     try:
-                        for address, length in chunks:
-                            fd, ring = _open_event(tid, address, length)
+                        for access, address, length in plan:
+                            fd, ring = _open_event(tid, address, length, access)
                             opened.append((fd, ring))
-                            events[fd] = (tid, address, length, ring)
+                            events[fd] = (tid, address, length, access, ring)
                             poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
                         active_tids.add(tid)
                     except Exception as exc:
@@ -316,7 +321,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             os.close(fd)
                         raise
                 for tid in active_tids - current:
-                    for fd, (event_tid, _address, _length, ring) in list(events.items()):
+                    for fd, (event_tid, _address, _length, _access, ring) in list(events.items()):
                         if event_tid == tid:
                             try:
                                 poller.unregister(fd)
@@ -335,15 +340,17 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                     "watcher_started",
                     threads=len(active_tids),
                     watch_ranges=len(entries),
-                    hardware_slots_per_thread=len(chunks),
+                    hardware_slots_per_thread=len(plan),
                     perf_events=len(events),
+                    watch_plan=[{"access": a, "address": f"0x{x:x}", "size": n} for a, x, n in plan],
+                    coverage=coverage_summary,
                 )
                 startup_logged = True
             for fd, flags in poller.poll(10):
                 metadata = events.get(fd)
                 if metadata is None:
                     continue
-                tid, watch_address, watch_size, ring = metadata
+                tid, watch_address, watch_size, access, ring = metadata
                 if flags & select.POLLHUP:
                     # A per-thread perf event commonly hangs up when its TID
                     # exits. The periodic TID scan will remove it from
@@ -385,7 +392,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                                 "perf_time_ns": 0,
                             })
                         continue
-                    address = sample["address"] or watch_address
+                    address = sample["ip"] if access == "execute" else (sample["address"] or watch_address)
                     for entry in entries:
                         start = entry["address"]
                         end = start + entry["length"]
@@ -403,15 +410,19 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                         read_size = min(8, end - address) if entry["value_type"] == "bytes" else value_sizes[entry["value_type"]]
                         if address + read_size > end:
                             continue
-                        try:
-                            memfd = os.open(f"/proc/{pid}/mem", os.O_RDONLY | os.O_CLOEXEC)
-                            try:
-                                raw = os.pread(memfd, read_size, address)
-                            finally:
-                                os.close(memfd)
-                        except OSError:
+                        if access == "execute":
                             raw = b""
-                        value = _decode(raw, entry["value_type"])
+                            value = None
+                        else:
+                            try:
+                                memfd = os.open(f"/proc/{pid}/mem", os.O_RDONLY | os.O_CLOEXEC)
+                                try:
+                                    raw = os.pread(memfd, read_size, address)
+                                finally:
+                                    os.close(memfd)
+                            except OSError:
+                                raw = b""
+                            value = _decode(raw, entry["value_type"])
                         if isinstance(value, float) and not math.isfinite(value):
                             value = str(value)
                         expected = entry.get("value_equals")
@@ -443,9 +454,15 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             "value_hex": raw.hex(),
                             "value": value,
                             "value_type": entry["value_type"],
-                            "access": "read_or_write",
+                            "access": access,
                             "watch_id": entry["id"],
                         }
+                        if access == "write":
+                            payload["value_after_hex"] = raw.hex()
+                            payload["value_after"] = value
+                        elif access == "read":
+                            payload["value_snapshot_hex"] = raw.hex()
+                            payload["value_snapshot"] = value
                         emit(entry, payload)
                         counts[entry["id"]] += 1
             if not events:
@@ -455,7 +472,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                 status("watcher_event_limit_reached", counts=counts)
                 break
     finally:
-        for fd, (_tid, _address, _length, ring) in list(events.items()):
+        for fd, (_tid, _address, _length, _access, ring) in list(events.items()):
             ring.close()
             os.close(fd)
         for stream in outputs.values():
