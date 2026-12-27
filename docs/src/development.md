@@ -34,9 +34,12 @@ Run the OSURP-specific CLI:
 
     py osurp.py --validate
 
-Install the package from the repository with `python -m pip install .`. Run the generic CLI with a `runtime-patcher.toml` in the current directory:
+Install the package from the repository with `python -m pip install -e .`. The generic CLI takes a PID and explicit patch file/directory arguments:
 
-    py -m runtime_patcher --validate
+    runtime-patcher 1234 ./fix.patch ./patch-collection/
+    runtime-patcher 1234 --validate ./fix.patch
+
+It does not read config files or discover patches from an implicit directory. OSURP's `osurp` command retains its config-driven workflow.
 
 CI runs generic engine tests covering strict patch-schema validation (including integer bounds, RIP-relative expectation encodings, and expected-byte guards), non-empty pre-JIT plan generation, launch-command resolution, executable mapping checks, x86-64 instruction-boundary validation, assembler relocation rejection, ptrace attach/detach cleanup, queued signal redelivery, remote syscalls, and W^X memory-protection transitions. The suite includes a live child-process integration test for ptrace and remote memory operations. CI also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 

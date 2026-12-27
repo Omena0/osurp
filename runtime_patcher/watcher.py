@@ -178,7 +178,7 @@ def run_watchers(
 ) -> None:
     if ctypes.sizeof(PerfEventAttr) != 128:
         raise RuntimeError(f"unexpected perf_event_attr size: {ctypes.sizeof(PerfEventAttr)}")
-    if _start_time(pid) != expected_start or _session(pid) != expected_session:
+    if _start_time(pid) != expected_start or (expected_session and _session(pid) != expected_session):
         raise PermissionError("target process identity changed before watchpoint setup")
 
     entries: list[dict[str, Any]] = [

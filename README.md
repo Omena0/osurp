@@ -128,15 +128,17 @@ from a checkout with:
 python -m pip install -e .
 ```
 
-Use the generic CLI with a `runtime-patcher.toml` in the current directory:
+The generic CLI takes an existing process PID and explicit patch files and/or
+directories. Directories are searched recursively; no config file or default
+patch directory is read:
 
 ```bash
-runtime-patcher --validate
-runtime-patcher --config ./runtime-patcher.toml
+runtime-patcher 1234 ./fix.patch ./patch-collection/
+runtime-patcher 1234 --validate ./fix.patch
 ```
 
-The `osurp` command (or `python osurp.py`) is the OSURP-specific entry point
-and defaults to this repository's `osurp.toml` and `patches/` directory.
+The `osurp` command (or `python osurp.py`) is the OSURP-specific entry point.
+It retains OSURP's config-driven launch/attach workflow and default `patches/` directory.
 
 Library imports are available from `runtime_patcher`, with lower-level
 operations in `runtime_patcher.engine` and memory monitoring in

@@ -234,11 +234,38 @@ def load_config(path: Path) -> dict[str, Any]:
     return config
 
 
-def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, Any]) -> list[LoadedPatch]:
-    directory.mkdir(parents=True, exist_ok=True)
+def load_patches(
+    sources: Path | list[Path] | tuple[Path, ...],
+    overrides: dict[str, str] | None = None,
+    config: dict[str, Any] | None = None,
+) -> list[LoadedPatch]:
+    """Load patch files and directories without requiring a config file.
+
+    A single Path directory preserves OSURP's legacy behavior of creating an
+    empty patch directory if absent. Explicit path collections never create
+    directories and recursively collect .patch files from directories.
+    """
+    if isinstance(sources, Path):
+        if sources.is_dir() or not sources.exists():
+            sources.mkdir(parents=True, exist_ok=True)
+            patch_paths = sorted(sources.glob("*.patch"))
+        else:
+            patch_paths = [sources]
+    else:
+        patch_paths: list[Path] = []
+        for source in sources:
+            if source.is_dir():
+                patch_paths.extend(source.rglob("*.patch"))
+            elif source.is_file():
+                patch_paths.append(source)
+            else:
+                raise FileNotFoundError(f"patch path does not exist: {source}")
+        patch_paths = sorted(dict.fromkeys(path.resolve() for path in patch_paths))
+    overrides = overrides or {}
+    config = config or {}
     loaded: list[LoadedPatch] = []
     seen: set[str] = set()
-    for path in sorted(directory.glob("*.patch")):
+    for path in patch_paths:
         try:
             raw_document = path.read_bytes()
             document = tomllib.loads(raw_document.decode("utf-8"))
@@ -947,9 +974,10 @@ def process_start_time(pid: int) -> int:
 def verify_process_identity(pid: int, expected_start_time: int, expected_session: str) -> None:
     if process_start_time(pid) != expected_start_time:
         raise ProcessLookupError(f"PID {pid} was reused after target discovery")
-    actual_session = read_process_environment(pid).get("OSURP_SESSION_ID")
-    if not expected_session or actual_session != expected_session:
-        raise PermissionError(f"PID {pid} does not belong to the expected OSURP session")
+    if expected_session:
+        actual_session = read_process_environment(pid).get("OSURP_SESSION_ID")
+        if actual_session != expected_session:
+            raise PermissionError(f"PID {pid} does not belong to the expected runtime-patcher session")
 
 
 def process_mappings(pid: int) -> list[tuple[int, int, str, str]]:
@@ -987,11 +1015,18 @@ def target_matches(target: dict[str, Any], name: str) -> bool:
 
 
 def find_target_entries(
-    session_id: str, started_ns: int, targets: list[tuple[str, dict[str, Any]]]
+    session_id: str,
+    started_ns: int,
+    targets: list[tuple[str, dict[str, Any]]],
+    process_id: int | None = None,
 ) -> dict[str, tuple[int, int, int, int, Path, str]]:
     """Find targets and bind each address to the process identity observed at discovery."""
     found: dict[str, tuple[int, int, int, int, Path, str]] = {}
-    for path in Path("/tmp").glob("perf-*.map"):
+    map_paths = (
+        [Path(f"/tmp/perf-{process_id}.map")]
+        if process_id is not None else list(Path("/tmp").glob("perf-*.map"))
+    )
+    for path in map_paths:
         try:
             stat = path.stat()
             if stat.st_mtime_ns < started_ns:
@@ -1003,7 +1038,9 @@ def find_target_entries(
             continue
         pid = int(match.group(1))
         try:
-            if read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
+            if process_id is not None and pid != process_id:
+                continue
+            if session_id and read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
                 continue
             discovered_start_time = process_start_time(pid)
         except (OSError, ValueError, RuntimeError):

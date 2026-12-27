@@ -48,6 +48,16 @@ class GenericEngineTests(unittest.TestCase):
         )
         self.assertIn("runtime-patcher", result.stdout)
 
+    def test_generic_cli_requires_process_and_explicit_patch_paths(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "runtime_patcher", "--help"],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("PID", result.stdout)
+        self.assertIn("PATCH_PATH", result.stdout)
+        self.assertNotIn("--config", result.stdout)
+        self.assertNotIn("--launch", result.stdout)
+
     def test_osurp_cli_keeps_its_specific_program_name(self):
         result = subprocess.run(
             [sys.executable, "osurp.py", "--version"],
@@ -59,6 +69,33 @@ class GenericEngineTests(unittest.TestCase):
         import runtime_patcher
         self.assertIs(runtime_patcher.engine, osurp)
         self.assertTrue(hasattr(runtime_patcher.watcher, "run_watchers"))
+
+
+    def test_load_patches_accepts_explicit_files_and_recursive_directories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            direct_dir = root / "direct"
+            direct_dir.mkdir()
+            direct = self.write_patch(direct_dir)
+            collection = root / "collection"
+            nested = collection / "nested"
+            nested.mkdir(parents=True)
+            second = nested / "second.patch"
+            second.write_text(
+                '[patch]\\nid = "second"\\nformat = 1\\n'
+                '[[targets]]\\nid = "entry"\\nmethod = "Fixture.Method"\\n'
+                '[[operations]]\\nid = "write-one"\\ntarget = "entry"\\nkind = "write"\\noffset = 0\\nbytes = "90"\\n',
+                encoding="utf-8",
+            )
+            patches = osurp.load_patches([direct, collection], {}, None)
+            self.assertEqual({patch.patch_id for patch in patches}, {"fixture", "second"})
+
+    def test_load_patches_does_not_create_missing_explicit_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            missing = Path(temp) / "not-created"
+            with self.assertRaises(FileNotFoundError):
+                osurp.load_patches([missing], {}, None)
+            self.assertFalse(missing.exists())
 
     def test_valid_minimal_patch_and_prejit_plan(self):
         with tempfile.TemporaryDirectory() as temp:
