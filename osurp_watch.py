@@ -189,6 +189,19 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
             merged.append([start, end])
     chunks = [chunk for start, end in merged for chunk in _chunks(start, end - start)]
     if len(chunks) > 4:
+        # Fall back to aligned 8-byte windows. These can cover neighboring
+        # bytes, but event addresses are still filtered against each exact
+        # requested range below. This often saves slots for unaligned patches.
+        wide_chunks = []
+        for start, end in merged:
+            cursor = start & ~7
+            aligned_end = (end + 7) & ~7
+            while cursor < aligned_end:
+                wide_chunks.append((cursor, 8))
+                cursor += 8
+        if len(wide_chunks) < len(chunks):
+            chunks = wide_chunks
+    if len(chunks) > 4:
         raise RuntimeError(
             f"{len(chunks)} hardware watchpoint slots are required for {len(entries)} modified/watched ranges; "
             "x86-64 provides only four per thread. Narrow the watched ranges."
