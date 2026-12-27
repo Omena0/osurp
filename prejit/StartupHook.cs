@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
-using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 
@@ -21,7 +20,6 @@ public static class StartupHook
             {
                 File.Delete(prefix + ".ready");
                 File.Delete(prefix + ".release");
-                File.Delete(prefix + ".types");
             }
             catch (Exception ex)
             {
@@ -111,8 +109,6 @@ public static class StartupHook
 
         if (circleType != null)
         {
-            WriteCircleRuntimeMetadata(assembly, circleType);
-
             ConstructorInfo? constructor = circleType.GetConstructor(
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 binder: null,
@@ -137,6 +133,34 @@ public static class StartupHook
             Log("ArgonMainCirclePiece type was not found");
         }
 
+        Type? sliderBallType = assembly.GetType(
+            "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonSliderBall",
+            throwOnError: false);
+
+        if (sliderBallType != null)
+        {
+            int callbackCount = 0;
+            const BindingFlags callbackFlags = BindingFlags.Instance | BindingFlags.Static |
+                                               BindingFlags.Public | BindingFlags.NonPublic |
+                                               BindingFlags.DeclaredOnly;
+
+            foreach (MethodInfo method in sliderBallType.GetMethods(callbackFlags))
+            {
+                if (!method.Name.StartsWith("<LoadComplete>b__", StringComparison.Ordinal))
+                    continue;
+
+                Prepare(method, "ArgonSliderBall." + method.Name);
+                callbackCount++;
+            }
+
+            if (callbackCount == 0)
+                Log("ArgonSliderBall LoadComplete colour callback was not found");
+        }
+        else
+        {
+            Log("ArgonSliderBall type was not found");
+        }
+
         Type? transformerType = assembly.GetType(
             "osu.Game.Rulesets.Osu.Skinning.Argon.OsuArgonSkinTransformer",
             throwOnError: false);
@@ -146,70 +170,6 @@ public static class StartupHook
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         if (transformer != null)
             Prepare(transformer, "OsuArgonSkinTransformer.GetDrawableComponent");
-    }
-
-    private static void WriteCircleRuntimeMetadata(Assembly assembly, Type circleType)
-    {
-        Type? sliderHeadType = assembly.GetType(
-            "osu.Game.Rulesets.Osu.Objects.Drawables.DrawableSliderHead",
-            throwOnError: false);
-
-        if (sliderHeadType == null)
-            throw new InvalidOperationException("DrawableSliderHead type was not found");
-
-        FieldInfo? drawableObjectField = circleType.GetField(
-            "<drawableObject>k__BackingField",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-
-        if (drawableObjectField == null)
-            throw new InvalidOperationException("ArgonMainCirclePiece.drawableObject backing field was not found");
-
-        long drawableObjectOffset = GetFieldOffset(circleType, drawableObjectField);
-        long sliderHeadMethodTable = sliderHeadType.TypeHandle.Value.ToInt64();
-
-        if (drawableObjectOffset <= 0 || drawableObjectOffset > uint.MaxValue)
-            throw new InvalidOperationException($"invalid drawableObject field offset: 0x{drawableObjectOffset:x}");
-
-        if (sliderHeadMethodTable <= 0)
-            throw new InvalidOperationException("invalid DrawableSliderHead MethodTable pointer");
-
-        string path = markerPrefix() + ".types";
-        string temporaryPath = path + ".tmp";
-        File.WriteAllText(
-            temporaryPath,
-            $"drawable_object_offset=0x{drawableObjectOffset:x}\n" +
-            $"slider_head_method_table=0x{sliderHeadMethodTable:x}\n");
-        File.Move(temporaryPath, path, overwrite: true);
-
-        Log(
-            $"runtime type metadata: drawableObject offset=0x{drawableObjectOffset:x}; " +
-            $"DrawableSliderHead MethodTable=0x{sliderHeadMethodTable:x}");
-    }
-
-    private static long GetFieldOffset(Type declaringType, FieldInfo field)
-    {
-        // Obtain the CLR's real instance-field offset instead of assuming object layout.
-        // The dynamic method only takes the address of the field and subtracts the object base.
-        var getter = new DynamicMethod(
-            "OSURP_GetInstanceFieldOffset",
-            typeof(IntPtr),
-            new[] { typeof(object) },
-            typeof(StartupHook).Module,
-            skipVisibility: true);
-
-        ILGenerator il = getter.GetILGenerator();
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Castclass, declaringType);
-        il.Emit(OpCodes.Ldflda, field);
-        il.Emit(OpCodes.Conv_I);
-        il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Conv_I);
-        il.Emit(OpCodes.Sub);
-        il.Emit(OpCodes.Ret);
-
-        var getOffset = (Func<object, IntPtr>)getter.CreateDelegate(typeof(Func<object, IntPtr>));
-        object sample = RuntimeHelpers.GetUninitializedObject(declaringType);
-        return getOffset(sample).ToInt64();
     }
 
     private static void Prepare(MethodBase method, string label)
