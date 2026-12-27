@@ -1,5 +1,6 @@
 [general]
-game = "~/osu/osu.AppImage"
+command = ["~/osu/osu.AppImage"]
+working_directory = "~/osu"
 patch_dir = "patches"
 timeout = 1800
 poll_interval = 0.02
