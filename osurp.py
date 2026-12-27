@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_PATCH_DIR = BASE_DIR / "patches"
 DEFAULT_CONFIG = BASE_DIR / "osurp.toml"
@@ -1675,6 +1675,7 @@ See the documentation and patches/ for complete examples.
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Discover JIT methods and apply declarative runtime patches")
+    parser.add_argument("--version", action="version", version=f"OSURP {VERSION}")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="OSURP TOML config file")
     parser.add_argument("--launch", nargs="+", metavar="ARG", help="command and arguments to launch instead of general.command")
     parser.add_argument("--cwd", type=Path, help="working directory for the launched command")
