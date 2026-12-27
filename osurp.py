@@ -1113,7 +1113,7 @@ def x64_instruction_boundaries(code: bytes) -> frozenset[int]:
         )
 
     boundaries = {0}
-    address_pattern = re.compile(r"^\\s*([0-9a-fA-F]+):\\s+(.+)$")
+    address_pattern = re.compile(r"^\s*([0-9a-fA-F]+):\s+(.+)$")
     for line in result.stdout.splitlines():
         match = address_pattern.match(line)
         if match is None:
