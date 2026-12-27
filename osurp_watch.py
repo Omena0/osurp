@@ -59,8 +59,11 @@ class PerfEventAttr(ctypes.Structure):
     ]
 
 
-def _start_time(pid: int) -> int:
-    raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+def _start_time(pid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
     return int(raw[raw.rfind(")") + 2:].split()[19])
 
 
@@ -211,7 +214,9 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
     try:
         print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(chunks)}/4 hardware slots")
         next_scan = 0.0
-        while _start_time(pid) == expected_start:
+        while True:
+            if _start_time(pid) != expected_start:
+                break
             now = time.monotonic()
             if now >= next_scan:
                 current = _tids(pid)
@@ -308,6 +313,8 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                         }
                         emit(entry, payload)
                         counts[entry["id"]] += 1
+            if all(entry["max_events"] > 0 and counts[entry["id"]] >= entry["max_events"] for entry in entries):
+                break
     finally:
         for fd, (_tid, _address, _length, ring) in list(events.items()):
             ring.close()
