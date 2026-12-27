@@ -107,14 +107,14 @@ Fields:
 |---|---|
 | offset, length | Method-relative byte range to watch. |
 | value_type | Snapshot decoding: bytes, u8/u16/u32/u64, i8/i16/i32/i64, f32, or f64. |
-| value_equals | Optional exact decoded-value filter. For bytes, supply a hex string exactly as wide as the captured snapshot (up to 8 bytes). |
+| value_equals | Optional exact decoded-value filter. For bytes, supply a hex prefix (1–8 bytes). |
 | value_min, value_max | Optional inclusive numeric filters; only valid for numeric value types. |
 | output | JSON Lines output path; relative paths resolve from the patch file. Defaults to `osurp-debug.jsonl` beside `osurp.py`. |
 | fields | Event fields to include: timestamp_ns, perf_time_ns, pid, tid, ip, address, watch_address, watch_size, value_hex, value, access, watch_id. |
 | max_events | Per-operation event limit; 0 means unlimited. |
 | ip_offset, ip_length | Optional method-relative instruction-pointer filter; specify both. |
 
-Watchpoints observe writes only. Events are recorded after the write instruction, so `value` and `value_hex` are snapshots of memory immediately after the trap, not guaranteed historical store operands. The instruction pointer identifies the writing instruction.
+Watchpoints observe writes only. Events are delivered after the store; `value` and `value_hex` are memory snapshots read by the logger, not the historical store operand, and another thread may modify the bytes before they are read. `ip` is the sampled RIP at the hardware trap and may point just after the writing instruction; it is not guaranteed to be the store instruction's first byte. The optional IP filter applies to this sampled RIP. `watch_size` is the hardware breakpoint chunk size, not the actual store width. `perf_time_ns` is the kernel event timestamp; `timestamp_ns` is when OSURP formats the log record.
 
 The Linux x86-64 backend uses hardware debug-register watchpoints. It has four slots per thread; adjacent/overlapping ranges are coalesced, but configurations requiring more than four slots fail explicitly. The kernel's perf subsystem must permit hardware breakpoint events.
 
