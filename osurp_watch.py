@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import fcntl
 import json
+import math
 import mmap
 import os
 import select
@@ -297,6 +298,19 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                                 os.close(memfd)
                         except OSError:
                             raw = b""
+                        value = _decode(raw, entry["value_type"])
+                        if isinstance(value, float) and not math.isfinite(value):
+                            value = str(value)
+                        expected = entry.get("value_equals")
+                        if expected is not None:
+                            if entry["value_type"] == "bytes":
+                                expected = bytes.fromhex(expected).hex()
+                            if value != expected:
+                                continue
+                        if entry.get("value_min") is not None and (value is None or value < entry["value_min"]):
+                            continue
+                        if entry.get("value_max") is not None and (value is None or value > entry["value_max"]):
+                            continue
                         payload = {
                             "timestamp_ns": time.time_ns(),
                             "perf_time_ns": sample["perf_time_ns"],
@@ -307,7 +321,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             "watch_address": f"0x{watch_address:x}",
                             "watch_size": watch_size,
                             "value_hex": raw.hex(),
-                            "value": _decode(raw, entry["value_type"]),
+                            "value": value,
                             "access": "write",
                             "watch_id": entry["id"],
                         }
