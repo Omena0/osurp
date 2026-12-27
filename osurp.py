@@ -361,6 +361,39 @@ def read_process_environment(pid: int) -> dict[str, str]:
     return result
 
 
+def read_circle_runtime_metadata(pid: int) -> dict[str, int]:
+    path = Path(f"/tmp/osurp-prejit-{pid}.types")
+    if not path.is_file():
+        raise RuntimeError(
+            f"startup hook did not produce runtime type metadata ({path} is missing); "
+            "fully close osu! and relaunch it through this OSURP build"
+        )
+
+    values: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        try:
+            values[key.strip()] = int(raw_value.strip(), 0)
+        except ValueError as exc:
+            raise RuntimeError(f"invalid runtime metadata entry in {path}: {line!r}") from exc
+
+    required = {"drawable_object_offset", "slider_head_method_table"}
+    missing = required - values.keys()
+    if missing:
+        raise RuntimeError(f"runtime metadata {path} is missing: {', '.join(sorted(missing))}")
+
+    offset = values["drawable_object_offset"]
+    method_table = values["slider_head_method_table"]
+    if not 0 < offset <= 0xffffffff:
+        raise RuntimeError(f"invalid drawableObject field offset: 0x{offset:x}")
+    if not 0 < method_table <= 0xffffffffffffffff:
+        raise RuntimeError(f"invalid DrawableSliderHead MethodTable: 0x{method_table:x}")
+
+    return values
+
+
 def find_running_osu_instances() -> list[int]:
     """Find live AppImage-hosted osu! CoreCLR processes, not the AppImage launcher stub."""
     found: list[int] = []
@@ -1384,6 +1417,22 @@ def main() -> int:
                 dependency_entry = resolved_entries[f"{patch.patch_id}/{dependency}"]
                 extra_name = "_target_" + dependency.replace("-", "_")
                 extra_parameters[extra_name] = dependency_entry[1]
+
+            if patch.patch_id == "argon-opacity" and target["id"] == "circle-colour-callback":
+                try:
+                    runtime_metadata = read_circle_runtime_metadata(pid)
+                except Exception as exc:
+                    print(f"[failed] {target_key}: runtime type metadata: {exc}", file=sys.stderr)
+                    failed = True
+                    del pending[key]
+                    continue
+                extra_parameters["_drawable_object_offset"] = runtime_metadata["drawable_object_offset"]
+                extra_parameters["_slider_head_method_table"] = runtime_metadata["slider_head_method_table"]
+                print(
+                    "[runtime-type] DrawableSliderHead MethodTable="
+                    f"0x{runtime_metadata['slider_head_method_table']:x}; "
+                    f"drawableObject offset=0x{runtime_metadata['drawable_object_offset']:x}"
+                )
 
             print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
             print(f"         {method_name}")
