@@ -224,7 +224,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
 
     def status(access: str, **details: Any) -> None:
         payload = {"timestamp_ns": time.time_ns(), "access": access, "pid": pid, **details}
-        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\\n"
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
         for stream in outputs.values():
             stream.write(line)
             stream.flush()
