@@ -2526,6 +2526,14 @@ def main() -> int:
                     None,
                 )
                 if identity is None:
+                    record = {
+                        "timestamp_ns": time.time_ns(),
+                        "access": "watcher_parent_error",
+                        "pid": watched_pid,
+                        "error": "could not resolve target process identity",
+                    }
+                    with debug_output.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(record, separators=(",", ":")) + "\\n")
                     print(f"[debug] cannot resolve process identity for PID {watched_pid}", file=sys.stderr)
                     continue
                 _, watched_start, _, _, _, _ = identity
@@ -2540,21 +2548,55 @@ def main() -> int:
                     suffix=".jsonl", dir="/tmp",
                 )
                 pid_manifest = Path(manifest_name)
+                pid_entries = [entry for entry in entries if entry["pid"] == watched_pid]
                 with os.fdopen(manifest_fd, "w", encoding="utf-8") as stream:
                     stream.write("\n".join(
-                        json.dumps(entry, separators=(",", ":"))
-                        for entry in entries if entry["pid"] == watched_pid
+                        json.dumps(entry, separators=(",", ":")) for entry in pid_entries
                     ) + "\n")
                 command[-2] = str(pid_manifest)
-                watcher = subprocess.Popen(
-                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, start_new_session=True,
-                )
+                watcher_log = debug_output.with_name("osurp-debug-watcher.log")
+                parent_record = {
+                    "timestamp_ns": time.time_ns(),
+                    "access": "watcher_spawned",
+                    "pid": watched_pid,
+                    "watcher_pid": None,
+                    "manifest_entries": len(pid_entries),
+                    "manifest": str(pid_manifest),
+                    "command": command,
+                    "stderr_log": str(watcher_log),
+                }
+                with debug_output.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(parent_record, separators=(",", ":")) + "\\n")
+                    stream.flush()
+                try:
+                    with watcher_log.open("a", encoding="utf-8") as error_stream:
+                        watcher = subprocess.Popen(
+                            command, stdin=subprocess.DEVNULL, stdout=error_stream,
+                            stderr=error_stream, start_new_session=True,
+                        )
+                except OSError as exc:
+                    with debug_output.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({
+                            "timestamp_ns": time.time_ns(),
+                            "access": "watcher_spawn_error",
+                            "pid": watched_pid,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }, separators=(",", ":")) + "\\n")
+                    raise
+                parent_record["watcher_pid"] = watcher.pid
+                with debug_output.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({
+                        "timestamp_ns": time.time_ns(),
+                        "access": "watcher_process_started",
+                        "pid": watched_pid,
+                        "watcher_pid": watcher.pid,
+                        "manifest_entries": len(pid_entries),
+                    }, separators=(",", ":")) + "\\n")
                 log_paths = sorted({
                     str(Path(entry.get("output") or debug_output))
-                    for entry in entries if entry["pid"] == watched_pid
+                    for entry in pid_entries
                 })
-                print(f"[watch] monitor PID {watcher.pid}; log(s): {', '.join(log_paths)}")
+                print(f"[watch] monitor PID {watcher.pid}; log(s): {', '.join(log_paths)}; diagnostics: {watcher_log}")
         else:
             print("[debug] no memory ranges were modified or explicitly watched")
         debug_manifest.unlink(missing_ok=True)
