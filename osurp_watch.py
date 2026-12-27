@@ -312,7 +312,10 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                         if expected is not None:
                             if entry["value_type"] == "bytes":
                                 expected = bytes.fromhex(expected).hex()
-                            if value != expected:
+                            if entry["value_type"] == "bytes":
+                                if not value.startswith(expected):
+                                    continue
+                            elif value != expected:
                                 continue
                         if entry.get("value_min") is not None and (value is None or value < entry["value_min"]):
                             continue
