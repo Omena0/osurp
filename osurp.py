@@ -956,10 +956,11 @@ def list_tids(pid: int) -> set[int]:
         return set()
 
 
-def detach_all(libc, tids: list[int]) -> None:
+def detach_all(libc, tids: list[int], signal_to_deliver: int = 0) -> None:
+    """Detach every traced thread, optionally delivering one signal on resume."""
     for tid in reversed(tids):
         try:
-            ptrace_call(libc, PTRACE_DETACH, tid)
+            ptrace_call(libc, PTRACE_DETACH, tid, data=signal_to_deliver)
         except OSError as exc:
             if exc.errno not in (errno.ESRCH, errno.ECHILD):
                 print(f"[warning] detach TID {tid}: {exc}", file=sys.stderr)
@@ -1065,7 +1066,10 @@ def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tupl
     return result
 
 
-def mprotect_pages(libc, tid: int, syscall_address: int, pid: int, writes: list[tuple[int, bytes]]) -> list[tuple[int, int]]:
+def mprotect_pages(
+    libc, tid: int, syscall_address: int, pid: int,
+    writes: list[tuple[int, bytes]], changed: list[tuple[int, int]],
+) -> None:
     page_size = os.sysconf("SC_PAGE_SIZE")
     maps = process_mappings(pid)
     pages: dict[int, int] = {}
@@ -1079,22 +1083,23 @@ def mprotect_pages(libc, tid: int, syscall_address: int, pid: int, writes: list[
             if mapping is None:
                 raise RuntimeError(f"address 0x{page:x} is not in a complete mapped page")
             perms = mapping[2]
-            prot = (PROT_READ if "r" in perms else 0) | (PROT_WRITE if "w" in perms else 0) | (PROT_EXEC if "x" in perms else 0)
+            prot = (
+                (PROT_READ if "r" in perms else 0)
+                | (PROT_WRITE if "w" in perms else 0)
+                | (PROT_EXEC if "x" in perms else 0)
+            )
             pages[page] = prot
-    changed: list[tuple[int, int]] = []
-    try:
-        for page, old_prot in sorted(pages.items()):
-            # Always remove execute permission while a page is writable, even
-            # when the target mapping was already RW or RWX.
-            new_prot = (old_prot | PROT_READ | PROT_WRITE) & ~PROT_EXEC
-            if new_prot == old_prot:
-                continue
-            remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (page, page_size, new_prot))
-            changed.append((page, old_prot))
-        return changed
-    except Exception:
-        restore_protections(libc, tid, syscall_address, changed)
-        raise
+
+    for page, old_prot in sorted(pages.items()):
+        # Always remove execute permission while a page is writable, even
+        # when the target mapping was already RW or RWX.
+        new_prot = (old_prot | PROT_READ | PROT_WRITE) & ~PROT_EXEC
+        if new_prot == old_prot:
+            continue
+        remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (page, page_size, new_prot))
+        # Keep the caller's list updated immediately after each successful
+        # change so a later failure cannot hide already-modified page states.
+        changed.append((page, old_prot))
 
 
 def restore_protections(libc, tid: int, syscall_address: int, changed: list[tuple[int, int]]) -> None:
@@ -1530,6 +1535,7 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
     syscall_address: int | None = None
     patch_published = False
     rollback_incomplete = False
+    safe_to_resume = True
     try:
         tid = pid if pid in tids else tids[0]
         syscall_address = find_vdso_syscall(libc, tid, pid)
@@ -1552,8 +1558,9 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
                     f"overlapping patch operations: {previous.label!r} and {current.label!r}"
                 )
 
-        changed_pages = mprotect_pages(
-            libc, tid, syscall_address, pid, [(write.address, write.data) for write in writes]
+        mprotect_pages(
+            libc, tid, syscall_address, pid,
+            [(write.address, write.data) for write in writes], changed_pages,
         )
         try:
             for write in writes:
@@ -1602,7 +1609,11 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
                 tid = pid if pid in tids else tids[0]
                 restore_protections(libc, tid, syscall_address, changed_pages)
             except Exception as exc:
+                safe_to_resume = False
                 print(f"[critical] could not restore page permissions: {exc}", file=sys.stderr)
+
+        if rollback_incomplete:
+            safe_to_resume = False
 
         if not patch_published and not rollback_incomplete and syscall_address is not None:
             tid = pid if pid in tids else tids[0]
@@ -1614,7 +1625,15 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
                         f"[warning] could not release unused trampoline 0x{address:x}: {exc}",
                         file=sys.stderr,
                     )
-        detach_all(libc, tids)
+        if safe_to_resume:
+            detach_all(libc, tids)
+        else:
+            print(
+                "[critical] target left stopped with SIGSTOP because rollback or page protections "
+                "could not be verified; inspect or terminate it before sending SIGCONT",
+                file=sys.stderr,
+            )
+            detach_all(libc, tids, signal_to_deliver=signal.SIGSTOP)
 
 
 def helper_main(args: list[str]) -> int:
