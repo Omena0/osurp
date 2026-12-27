@@ -352,21 +352,26 @@ def resolve_launch_command(command: str | list[str], working_directory: Path | N
     if not argv:
         raise ValueError("general.command cannot be empty")
 
+    cwd = (working_directory or Path.cwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        raise ValueError(f"working directory does not exist: {cwd}")
+
     executable = Path(argv[0]).expanduser()
-    if executable.is_absolute() or "/" in argv[0]:
+    if executable.is_absolute():
         resolved = executable.resolve()
         if not resolved.is_file() or not os.access(resolved, os.X_OK):
             raise ValueError(f"command is not an executable file: {resolved}")
+        argv[0] = str(resolved)
+    elif "/" in argv[0]:
+        resolved = (cwd / executable).resolve()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"command is not an executable file relative to {cwd}: {resolved}")
         argv[0] = str(resolved)
     else:
         located = shutil.which(argv[0])
         if located is None:
             raise ValueError(f"executable was not found on PATH: {argv[0]}")
         argv[0] = located
-
-    cwd = (working_directory or Path.cwd()).expanduser().resolve()
-    if not cwd.is_dir():
-        raise ValueError(f"working directory does not exist: {cwd}")
     return argv, cwd
 
 
@@ -382,7 +387,7 @@ def create_prejit_plan_file(patches: list[LoadedPatch]) -> Path:
                     "type": spec["type"],
                     "method": spec["method"],
                     "kind": spec.get("kind", "method"),
-                    "parameter_types": spec.get("parameter_types", []),
+                    "parameter_types": spec.get("parameter_types"),
                 }
                 identity = json.dumps(entry, sort_keys=True, separators=(",", ":"))
                 if identity not in seen:
@@ -499,7 +504,6 @@ def find_instrumented_runtime_processes(startup_hook: Path, native_profiler: Pat
             env.get("CORECLR_PROFILER") == PROFILER_CLSID
             and env.get("CORECLR_PROFILER_PATH_64") == expected_profiler
             and expected_hook in hook_paths
-            and env.get("OSURP_SESSION_ID")
         ):
             found.append(pid)
     return sorted(found)
