@@ -3,7 +3,6 @@
 from pathlib import Path
 
 from runtime_patcher.cli import main as generic_main
-from runtime_patcher.engine import VERSION
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -13,6 +12,7 @@ def main() -> int:
         app_name="OSURP",
         default_config=BASE_DIR / "osurp.toml",
         debug_output_name="osurp-debug.jsonl",
+        debug_output_path=BASE_DIR / "osurp-debug.jsonl",
     )
 
 

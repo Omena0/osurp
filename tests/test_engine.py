@@ -40,6 +40,26 @@ class GenericEngineTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return osurp.load_patches(directory, {}, {"patches": {}})
 
+
+    def test_generic_cli_has_its_own_program_name(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "runtime_patcher", "--version"],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("runtime-patcher", result.stdout)
+
+    def test_osurp_cli_keeps_its_specific_program_name(self):
+        result = subprocess.run(
+            [sys.executable, "osurp.py", "--version"],
+            check=True, capture_output=True, text=True,
+        )
+        self.assertIn("OSURP", result.stdout)
+
+    def test_package_exports_generic_engine_and_watcher(self):
+        import runtime_patcher
+        self.assertIs(runtime_patcher.engine, osurp)
+        self.assertTrue(hasattr(runtime_patcher.watcher, "run_watchers"))
+
     def test_valid_minimal_patch_and_prejit_plan(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

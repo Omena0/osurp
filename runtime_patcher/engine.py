@@ -1182,7 +1182,7 @@ def queue_thread_signal(libc: Any, pid: int, tid: int, sig: int) -> None:
 
 
 def detach_all(
-    libc: Any, tids: list[int], signal_to_deliver: int | None = None, *, pid: int | None = None
+    libc, tids: list[int], signal_to_deliver: int | None = None, *, pid: int | None = None
 ) -> list[str]:
     """Detach traced threads, redeliver interrupted signals, and report every failure.
 
@@ -1365,7 +1365,7 @@ def remote_syscall(libc: Any, tid: int, syscall_address: int, number: int, args:
 
 
 def mprotect_pages(
-    libc: Any, tid: int, syscall_address: int, pid: int,
+    libc, tid: int, syscall_address: int, pid: int,
     writes: list[tuple[int, bytes]], changed: list[tuple[int, int]],
 ) -> None:
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -1503,7 +1503,7 @@ def allocate_trampoline(libc: Any, tid: int, syscall_address: int, pid: int, cod
 
 
 def allocate_relative_trampoline(
-    libc: Any, tid: int, syscall_address: int, pid: int, code_prefix: bytes,
+    libc, tid: int, syscall_address: int, pid: int, code_prefix: bytes,
     patch_site: int, resume_address: int,
 ) -> tuple[int, int]:
     """Allocate a relay within rel32 range and append its branch back to the JIT body.

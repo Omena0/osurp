@@ -25,5 +25,4 @@ osurp = "osurp:main"
 
 [tool.setuptools]
 packages = ["runtime_patcher"]
-include-package-data = true
 py-modules = ["osurp"]

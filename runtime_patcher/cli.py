@@ -27,7 +27,13 @@ See the documentation and patches/ for complete examples.
 """)
 
 
-def main(*, app_name: str = "runtime-patcher", default_config: Path | None = None, debug_output_name: str = "runtime-patcher-debug.jsonl") -> int:
+def main(
+    *,
+    app_name: str = "runtime-patcher",
+    default_config: Path | None = None,
+    debug_output_name: str = "runtime-patcher-debug.jsonl",
+    debug_output_path: Path | None = None,
+) -> int:
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         fail("runtime patching currently supports Linux x86_64 only")
 
@@ -388,7 +394,7 @@ def main(*, app_name: str = "runtime-patcher", default_config: Path | None = Non
         ]
         pids = sorted({entry["pid"] for entry in entries})
         if pids:
-            debug_output = Path(sys.argv[0]).resolve().with_name(debug_output_name)
+            debug_output = (debug_output_path or (Path.cwd() / debug_output_name)).expanduser().resolve()
             if args.watch_patches:
                 debug_output.write_text("", encoding="utf-8")
             else:
