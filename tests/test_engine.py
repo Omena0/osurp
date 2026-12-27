@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
+import json
 import os
 import signal
 import subprocess
@@ -16,13 +18,19 @@ import osurp
 
 
 class GenericEngineTests(unittest.TestCase):
-    def write_patch(self, directory: Path, extra: str = "") -> Path:
+    def write_patch(
+        self, directory: Path, extra: str = "", target_extra: str = "",
+        kind: str = "write", offset: int = 0,
+    ) -> Path:
         path = directory / "fixture.patch"
+        operation_defaults = f'offset = {offset}\nbytes = "90"\n' if kind == "write" else ""
         path.write_text(
             '[patch]\nid = "fixture"\nformat = 1\n'
             '[[targets]]\nid = "entry"\nmethod = "Fixture.Method"\n'
-            '[[operations]]\nid = "write-one"\ntarget = "entry"\n'
-            'kind = "write"\noffset = 0\nbytes = "90"\n' + extra,
+            + target_extra
+            + '[[operations]]\nid = "write-one"\ntarget = "entry"\n'
+            + f'kind = "{kind}"\n'
+            + operation_defaults + extra,
             encoding="utf-8",
         )
         return path
@@ -34,12 +42,24 @@ class GenericEngineTests(unittest.TestCase):
     def test_valid_minimal_patch_and_prejit_plan(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(directory)
+            self.write_patch(
+                directory,
+                target_extra=(
+                    'prejit = [{ assembly = "Fixture", type = "Example.Type", '
+                    'method = "Run", kind = "method", parameter_types = [] }]\n'
+                ),
+            )
             patches = self.load(directory)
             self.assertEqual(patches[0].patch_id, "fixture")
             plan = osurp.create_prejit_plan_file(patches)
             try:
-                self.assertEqual(plan.read_text(), "[]")
+                self.assertEqual(json.loads(plan.read_text()), [{
+                    "assembly": "Fixture",
+                    "type": "Example.Type",
+                    "method": "Run",
+                    "kind": "method",
+                    "parameter_types": [],
+                }])
             finally:
                 plan.unlink(missing_ok=True)
 
@@ -84,16 +104,140 @@ class GenericEngineTests(unittest.TestCase):
             self.assertTrue(osurp.address_is_mapped(1, 0x3100, 8))
 
     def test_detach_errors_are_reported(self):
-        original = osurp.PENDING_SIGNALS.copy()
+        original = {tid: list(pending) for tid, pending in osurp.PENDING_SIGNALS.items()}
         osurp.PENDING_SIGNALS.clear()
         try:
             with patch.object(osurp, "ptrace_call", side_effect=[OSError(5, "I/O error"), 0]):
-                errors = osurp.detach_all(object(), [10, 11])
+                errors = osurp.detach_all(object(), [10, 11], pid=1)
         finally:
             osurp.PENDING_SIGNALS.clear()
             osurp.PENDING_SIGNALS.update(original)
         self.assertEqual(len(errors), 1)
         self.assertIn("TID 11", errors[0])
+
+
+    def test_negative_method_offset_is_rejected_during_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(directory, offset=-1)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+    def test_rip_int_fractional_expectation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'pattern = "48 8B 05 00 00 00 00 90"\nvalue = 1\nexpect = [1.5]\n',
+                kind="rip-int",
+            )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+    def test_rip_int_out_of_range_expectation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'pattern = "48 8B 05 00 00 00 00 90"\nvalue = 1\nwidth = 1\nexpect = [256]\n',
+                kind="rip-int",
+            )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+    def test_detach_clears_pending_signals_for_exited_tid(self):
+        osurp.PENDING_SIGNALS[12345] = [signal.SIGUSR1, signal.SIGUSR2]
+        try:
+            with patch.object(osurp, "ptrace_call", side_effect=OSError(errno.ESRCH, "gone")):
+                errors = osurp.detach_all(object(), [12345], pid=1)
+            self.assertEqual(errors, [])
+            self.assertNotIn(12345, osurp.PENDING_SIGNALS)
+        finally:
+            osurp.PENDING_SIGNALS.pop(12345, None)
+
+    def test_detach_redelivers_all_queued_signals(self):
+        class FakeLibC:
+            def __init__(self):
+                self.calls = []
+
+            def syscall(self, *args):
+                self.calls.append(args)
+                return 0
+
+        libc = FakeLibC()
+        osurp.PENDING_SIGNALS[12345] = [signal.SIGUSR1, signal.SIGUSR2]
+        try:
+            with (
+                patch.object(osurp, "process_start_time", return_value=123),
+                patch.object(osurp, "ptrace_call") as ptrace,
+            ):
+                errors = osurp.detach_all(libc, [12345], pid=99)
+            self.assertEqual(errors, [])
+            self.assertEqual(ptrace.call_args.kwargs["data"], signal.SIGUSR1)
+            self.assertEqual(libc.calls, [(234, 99, 12345, signal.SIGUSR2)])
+            self.assertNotIn(12345, osurp.PENDING_SIGNALS)
+        finally:
+            osurp.PENDING_SIGNALS.pop(12345, None)
+
+    def test_fail_closed_detach_does_not_redeliver_pending_sigcont(self):
+        osurp.PENDING_SIGNALS[12345] = [signal.SIGCONT, signal.SIGUSR1]
+        try:
+            with patch.object(osurp, "ptrace_call") as ptrace:
+                errors = osurp.detach_all(
+                    object(), [12345], signal_to_deliver=signal.SIGSTOP, pid=99
+                )
+            self.assertEqual(errors, [])
+            self.assertEqual(ptrace.call_args.kwargs["data"], signal.SIGSTOP)
+            self.assertNotIn(12345, osurp.PENDING_SIGNALS)
+        finally:
+            osurp.PENDING_SIGNALS.pop(12345, None)
+
+    def test_attach_tracks_tid_before_wait_completes(self):
+        with (
+            patch.object(osurp, "list_tids", return_value={12345}),
+            patch.object(osurp, "wait_for_stop", side_effect=RuntimeError("wait failed")),
+            patch.object(osurp, "ptrace_call") as ptrace,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "wait failed"):
+                osurp.attach_all_threads(object(), 12345)
+        self.assertEqual(
+            [call.args[1] for call in ptrace.call_args_list],
+            [osurp.PTRACE_ATTACH, osurp.PTRACE_DETACH],
+        )
+
+
+
+    def test_partial_attach_retries_transient_detach_without_stopping_target(self):
+        with (
+            patch.object(osurp, "list_tids", return_value={12345}),
+            patch.object(osurp, "wait_for_stop", side_effect=RuntimeError("wait failed")),
+            patch.object(
+                osurp, "ptrace_call",
+                side_effect=[0, OSError(errno.EIO, "transient detach"), 0],
+            ) as ptrace,
+            patch.object(osurp, "request_process_stop") as stop,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "wait failed"):
+                osurp.attach_all_threads(object(), 12345)
+        self.assertEqual(
+            [call.args[1] for call in ptrace.call_args_list],
+            [osurp.PTRACE_ATTACH, osurp.PTRACE_DETACH, osurp.PTRACE_DETACH],
+        )
+        stop.assert_not_called()
+
+    def test_launch_command_resolution_preserves_argv_without_shell(self):
+        argv, cwd = osurp.resolve_launch_command(
+            [sys.executable, "-c", "print('hello world')"], Path.cwd()
+        )
+        self.assertEqual(argv[0], str(Path(sys.executable).resolve()))
+        self.assertEqual(argv[1:], ["-c", "print('hello world')"])
+        self.assertTrue(cwd.is_dir())
+
+    def test_instruction_span_requires_complete_instructions(self):
+        code = bytes.fromhex("48 89 c0 90")
+        osurp.require_instruction_span(code, 0, 3, "valid")
+        with self.assertRaisesRegex(ValueError, "complete x86-64 instructions"):
+            osurp.require_instruction_span(code, 0, 2, "invalid")
 
     def test_local_assembly_labels_need_no_relocations(self):
         code = osurp.assemble_x64("jmp .Ldone\n.Ldone:\nnop", {})
@@ -173,7 +317,7 @@ class GenericEngineTests(unittest.TestCase):
             os.kill(child.pid, signal.SIGUSR1)
             with self.assertRaisesRegex(RuntimeError, "SIGUSR1"):
                 osurp.remote_syscall(libc, tid, syscall_address, 39, ())
-            self.assertEqual(osurp.PENDING_SIGNALS.get(tid), signal.SIGUSR1)
+            self.assertEqual(osurp.PENDING_SIGNALS.get(tid), [signal.SIGUSR1])
             errors = osurp.detach_all(libc, tids)
             tids = []
             self.assertEqual(errors, [])
@@ -190,6 +334,8 @@ class GenericEngineTests(unittest.TestCase):
                         pass
             osurp.PENDING_SIGNALS.clear()
             child.terminate()
+            if child.stdout is not None:
+                child.stdout.close()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
