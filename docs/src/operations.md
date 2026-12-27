@@ -110,7 +110,7 @@ Fields:
 | value_equals | Optional exact decoded-value filter. For bytes, supply a hex prefix (1–8 bytes). |
 | value_min, value_max | Optional inclusive numeric filters; only valid for numeric value types. |
 | output | JSON Lines output path; relative paths resolve from the patch file. Defaults to `osurp-debug.jsonl` beside `osurp.py`. |
-| fields | Event fields to include: timestamp_ns, perf_time_ns, pid, tid, ip, address, watch_address, watch_size, value_hex, value, access, watch_id. |
+| fields | Event fields to include: timestamp_ns, perf_time_ns, pid, tid, ip, address, watch_address, watch_size, value_hex, value, value_type, access, watch_id. |
 | max_events | Per-operation event limit; 0 means unlimited. |
 | ip_offset, ip_length | Optional method-relative instruction-pointer filter; specify both. |
 
