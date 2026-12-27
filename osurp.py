@@ -1461,8 +1461,8 @@ def rip_relative_data_references(code: bytes) -> list[tuple[int, int]]:
             check=True, capture_output=True, text=True,
         )
     references: set[tuple[int, int]] = set()
-    width_pattern = re.compile(r"\\b(BYTE|WORD|DWORD|QWORD|XMMWORD) PTR \\[rip(?:[+-][^]]*)?\\]", re.IGNORECASE)
-    target_pattern = re.compile(r"#\\s*(?:0x)?([0-9a-fA-F]+)\\s*$")
+    width_pattern = re.compile(r"\b(BYTE|WORD|DWORD|QWORD|XMMWORD) PTR \[rip(?:[+-][^]]*)?\]", re.IGNORECASE)
+    target_pattern = re.compile(r"#\s*(?:0x)?([0-9a-fA-F]+)\s*$")
     for line in result.stdout.splitlines():
         if "[rip" not in line.lower():
             continue
