@@ -1896,7 +1896,7 @@ def apply_target_patch(
         if debug_enabled:
             for write in writes:
                 watch_ranges.append({
-                    "id": f"debug:{target_address:x}:{write.label}",
+                    "id": f"debug:{target_address:x}:{write.address:x}:{write.label}:{len(watch_ranges)}",
                     "address": write.address,
                     "length": len(write.data),
                     "target_address": target_address,
