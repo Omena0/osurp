@@ -1,18 +1,18 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.9.1"
+version = "1.9.2"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Independently configures combo-coloured hit-circle layers and the moving Argon slider ball."
+description = "Controls hit-circle/slider-head opacity, moving Argon slider-ball opacity, and slider-body opacity."
 
 [parameters.circle_alpha]
 type = "float"
 default = 0.15
 min = 0.0
 max = 1.0
-description = "Alpha multiplier for combo-coloured hit-circle layers (including slider start circles)."
+description = "Alpha multiplier for combo-coloured hit-circle layers, including slider start circles."
 
 [parameters.slider_ball_alpha]
 type = "float"
@@ -55,12 +55,15 @@ overwrite = 5
 already_pattern = "E9 ?? ?? ?? ??"
 already_pattern_offset = 0x5b
 asm = """
-# Replay the original Color4.A load and scale combo-coloured circle layers.
+# Replay Color4.A, multiply it, then jump over the embedded scalar.
+# The explicit branch is essential: execution must never fall through into data.
 vmovss xmm3, DWORD PTR [rbp + 0x2c]
 vmulss xmm3, xmm3, DWORD PTR [rip + .Lcircle_alpha]
+jmp .Lcircle_alpha_done
 .align 4
 .Lcircle_alpha:
 .long ${circle_alpha:f32bits}
+.Lcircle_alpha_done:
 """
 
 [[operations]]
