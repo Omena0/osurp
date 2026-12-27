@@ -1,11 +1,18 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.5.0"
+version = "1.6.0"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Inspect the shared Argon accent-colour callback before applying opacity to all combo-coloured layers."
+description = "Scales the shared Argon combo-colour alpha while preserving the white ring and number."
+
+[parameters.combo_alpha]
+type = "float"
+default = 0.15
+min = 0.0
+max = 1.0
+description = "Alpha multiplier for all combo-coloured Argon circle and slider-head layers."
 
 [parameters.slider_body_alpha]
 type = "float"
@@ -14,11 +21,16 @@ min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
-# Both HitCircle and SliderHeadHitCircle use ArgonMainCirclePiece.
-# The same accent-colour callback assigns combo colours to outerFill,
-# outerGradient, innerGradient, innerFill, kiaiContainer and flash.
-# The number and border are assigned separately and must remain opaque.
-# Dump the callback to identify the native colour argument path exactly.
+# ArgonMainCirclePiece.<LoadComplete>b__23_1 receives the new combo Color4.
+# The callback reads RGBA from the ValueChangedEvent at [rbp+0x20..0x2c],
+# then fans those channels out into outerFill, outerGradient, innerGradient,
+# innerFill, kiaiContainer and flash. The final float is Color4.A.
+# Scale that alpha once, before any of the colour/gradient assignments. The
+# white border and number are not fed by this callback and stay opaque.
+#
+# The original instruction at +0x5b is a 5-byte vmovss xmm3,[rbp+0x2c].
+# The relative trampoline replays that load, multiplies xmm3 by combo_alpha,
+# and returns at +0x60. It uses no GPR, flags, or stack slots.
 
 [[targets]]
 id = "circle-colour-callback"
@@ -33,9 +45,21 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "inspect-circle-colour-callback"
+id = "scale-combo-colour-alpha"
 target = "circle-colour-callback"
-kind = "dump"
+kind = "relative-detour"
+pattern = "C5 FA 10 5D 2C"
+overwrite = 5
+already_pattern = "E9 ?? ?? ?? ??"
+already_pattern_offset = 0x5b
+asm = """
+    vmovss xmm3, DWORD PTR [rbp + 0x2c]
+    vmulss xmm3, xmm3, DWORD PTR [rip + .Lcombo_alpha]
+    jmp .Lafter_constant
+.Lcombo_alpha:
+    .long ${combo_alpha:f32bits}
+.Lafter_constant:
+"""
 
 [[operations]]
 id = "slider-body-alpha-092"
