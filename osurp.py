@@ -1449,6 +1449,35 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
         subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(object_path), str(binary_path)], check=True, capture_output=True, text=True)
         return binary_path.read_bytes()
 
+def rip_relative_data_references(code: bytes) -> list[tuple[int, int]]:
+    """Return (offset, width) for RIP-relative memory operands in assembled code."""
+    if not code:
+        return []
+    with tempfile.TemporaryDirectory(prefix="osurp-riprefs-") as directory:
+        binary = Path(directory) / "trampoline.bin"
+        binary.write_bytes(code)
+        result = subprocess.run(
+            ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64", "-Mintel", str(binary)],
+            check=True, capture_output=True, text=True,
+        )
+    references: set[tuple[int, int]] = set()
+    width_pattern = re.compile(r"\\b(BYTE|WORD|DWORD|QWORD|XMMWORD) PTR \\[rip(?:[+-][^]]*)?\\]", re.IGNORECASE)
+    target_pattern = re.compile(r"#\\s*(?:0x)?([0-9a-fA-F]+)\\s*$")
+    for line in result.stdout.splitlines():
+        if "[rip" not in line.lower():
+            continue
+        width_match = width_pattern.search(line)
+        target_match = target_pattern.search(line)
+        if width_match is None or target_match is None:
+            continue
+        width = {
+            "BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8, "XMMWORD": 16,
+        }[width_match.group(1).upper()]
+        offset = int(target_match.group(1), 16)
+        if 0 <= offset and offset + width <= len(code):
+            references.add((offset, width))
+    return sorted(references)
+
 
 def allocate_trampoline(libc, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -1630,6 +1659,7 @@ def build_writes_for_target(
     pid: int, tid: int, syscall_address: int, target_address: int, target_size: int,
     target_ops: list[dict[str, Any]], parameters: dict[str, Any],
     allocations: list[tuple[int, int]], watch_ranges: list[dict[str, Any]],
+    debug_enabled: bool = False,
 ) -> list[PlannedWrite]:
     libc = get_libc()
     code = read_remote(libc, tid, target_address, target_size)
@@ -1738,6 +1768,22 @@ def build_writes_for_target(
                     jump = relative_jump(address, trampoline)
 
                 allocations.append((trampoline, size))
+                if debug_enabled:
+                    for reference_offset, reference_size in rip_relative_data_references(asm_code):
+                        watch_ranges.append({
+                            "id": f"debug:{op_id}:trampoline:{trampoline + reference_offset:x}",
+                            "address": trampoline + reference_offset,
+                            "length": reference_size,
+                            "target_address": target_address,
+                            "output": None,
+                            "fields": [
+                                "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
+                                "address", "watch_address", "watch_size", "value_hex",
+                                "value", "value_type", "access", "watch_id",
+                            ],
+                            "value_type": "bytes",
+                            "max_events": 0,
+                        })
                 patch = jump + b"\\x90" * (overwrite - len(jump))
                 original = code[offset:offset + overwrite]
                 writes.append(PlannedWrite(address, patch, original, op_id))
@@ -1898,10 +1944,18 @@ def apply_target_patch(
         syscall_address = find_vdso_syscall(libc, tid, pid)
         writes = build_writes_for_target(
             pid, tid, syscall_address, target_address, target_size,
-            operations, parameters, allocations, watch_ranges,
+            operations, parameters, allocations, watch_ranges, debug_enabled,
         )
         if debug_enabled:
+            detour_ids = {
+                operation["id"] for operation in operations
+                if operation.get("kind") in {"detour", "relative-detour"}
+            }
             for write in writes:
+                # A detour's overwritten bytes are instructions, not data.
+                # Its RIP-relative literal references are registered above.
+                if write.label in detour_ids:
+                    continue
                 watch_ranges.append({
                     "id": f"debug:{target_address:x}:{write.address:x}:{write.label}:{len(watch_ranges)}",
                     "address": write.address,
