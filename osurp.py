@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import errno
 import functools
+import hashlib
 import json
 import math
 import os
@@ -194,6 +195,7 @@ class LoadedPatch:
     path: Path
     document: dict[str, Any]
     parameters: dict[str, Any]
+    content_sha256: str
 
     @property
     def patch_id(self) -> str:
@@ -218,7 +220,9 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
     seen: set[str] = set()
     for path in sorted(directory.glob("*.patch")):
         try:
-            document = tomllib.loads(path.read_text(encoding="utf-8"))
+            raw_document = path.read_bytes()
+            document = tomllib.loads(raw_document.decode("utf-8"))
+            content_sha256 = hashlib.sha256(raw_document).hexdigest()
             meta = document.get("patch")
             if not isinstance(meta, dict) or not meta.get("id"):
                 raise ValueError("missing [patch].id")
@@ -329,7 +333,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             merged_overrides = {f"{meta['id']}.{key}": str(value) for key, value in patch_config.items() if key != "enabled"}
             merged_overrides.update(overrides)
             params = resolve_parameters(document, merged_overrides)
-            loaded.append(LoadedPatch(path, document, params))
+            loaded.append(LoadedPatch(path, document, params, content_sha256))
             print(f"[load] {meta['id']} v{meta.get('version', '0')}: {path.name} ({len(targets)} targets, {len(operations)} operations)")
             if params:
                 rendered = ", ".join(
@@ -1452,7 +1456,7 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
 
 
 def helper_main(args: list[str]) -> int:
-    if len(args) != 7:
+    if len(args) != 8:
         fail("invalid internal worker arguments")
     pid = int(args[1], 0)
     address = int(args[2], 0)
@@ -1460,7 +1464,12 @@ def helper_main(args: list[str]) -> int:
     patch_path = Path(args[4])
     target_id = args[5]
     params = tomllib.loads(args[6])
-    doc = tomllib.loads(patch_path.read_text(encoding="utf-8"))
+    expected_digest = args[7]
+    raw_document = patch_path.read_bytes()
+    actual_digest = hashlib.sha256(raw_document).hexdigest()
+    if actual_digest != expected_digest:
+        fail("patch file changed after validation; refusing to execute an unvalidated patch")
+    doc = tomllib.loads(raw_document.decode("utf-8"))
     ops = [op for op in doc.get("operations", []) if op.get("target") == target_id]
     apply_target_patch(pid, address, size, ops, params)
     return 0
@@ -1485,7 +1494,8 @@ def run_privileged_patch(
     params_toml = "\n".join(pairs)
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
-                        str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id, params_toml]
+                        str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
+                        params_toml, patch.content_sha256]
     return subprocess.run(command, text=True).returncode
 
 
