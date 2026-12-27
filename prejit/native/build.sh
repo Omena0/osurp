@@ -12,7 +12,7 @@ mkdir -p "$OUT"
 
 CXX="${CXX:-}"
 if [[ -z "$CXX" ]]; then
-    CXX="$(command -v c++ || command -v clang++ || true)"
+    CXX="$(command -v clang++ || command -v c++ || true)"
 fi
 if [[ -z "$CXX" ]] || ! command -v "$CXX" >/dev/null 2>&1; then
     echo "error: OSURP's native profiler requires a C++17 compiler (g++ or clang++)." >&2
