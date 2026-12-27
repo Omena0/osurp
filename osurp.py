@@ -1075,8 +1075,16 @@ def attach_all_threads(libc, pid: int) -> list[int]:
                 stable = 0
             time.sleep(0.02)
         raise TimeoutError("could not stop all target threads within 15 seconds")
-    except Exception:
-        detach_all(libc, attached)
+    except Exception as original_error:
+        detach_errors = detach_all(libc, attached)
+        if detach_errors:
+            try:
+                os.kill(pid, signal.SIGSTOP)
+            except OSError:
+                pass
+            retry_errors = detach_all(libc, attached)
+            details = "; ".join(detach_errors + retry_errors)
+            raise RuntimeError(f"failed to detach partially attached target threads: {details}") from original_error
         raise
 
 
@@ -1209,8 +1217,8 @@ def relative_jump(source: int, destination: int) -> bytes:
 
 
 def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
-    if shutil.which("as") is None or shutil.which("objcopy") is None:
-        raise RuntimeError("GNU binutils (as and objcopy) are required for .patch asm blocks")
+    if any(shutil.which(tool) is None for tool in ("as", "objcopy", "objdump")):
+        raise RuntimeError("GNU binutils (as, objcopy, and objdump) are required for .patch asm blocks")
     rendered = render_template(source, parameters)
     wrapper = ".intel_syntax noprefix\n.text\n.global osurp_patch_entry\nosurp_patch_entry:\n" + rendered + "\n"
     with tempfile.TemporaryDirectory(prefix="osurp-asm-") as temp_dir:
