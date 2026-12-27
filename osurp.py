@@ -2457,6 +2457,11 @@ def main() -> int:
             else:
                 debug_output.touch(exist_ok=True)
             os.chmod(debug_output, 0o666)
+            for entry in entries:
+                output_path = Path(entry.get("output") or debug_output).expanduser()
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.touch(exist_ok=True)
+                os.chmod(output_path, 0o666)
             for watched_pid in pids:
                 identity = next(
                     (entry for entry in resolved_entries.values() if entry[0] == watched_pid),
