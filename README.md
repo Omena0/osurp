@@ -43,14 +43,16 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-combo_alpha = 0.15
+circle_combo_alpha = 0.15
+slider_head_combo_alpha = 0.15
 slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.combo_alpha=0.05
+py osurp.py --set argon-opacity.slider_head_combo_alpha=0.05
+py osurp.py --set argon-opacity.circle_combo_alpha=0.15
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
@@ -71,18 +73,19 @@ py osurp.py --validate
   memory, before it is JIT-compiled. This makes the normal
   `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
 - The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
-  `OsuArgonSkinTransformer.GetDrawableComponent`, and the
-  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback.
-- The callback receives the combo colour as a `Color4`. Its alpha channel is
-  read once, then propagated into the outer/inner fills, both gradients, the
-  Kiai container, and flash. The white border and number are not assigned from
-  this callback and remain opaque.
-- OSURP scales that incoming alpha once, before the callback builds any of the
-  combo-coloured layers. Its 5-byte relative detour replays the original
-  `vmovss` load, multiplies `xmm3` by `combo_alpha`, and resumes at the next
-  instruction. The injected code touches no general-purpose register, flags,
-  or stack slot. The relay page is reserved within rel32 range using
-  `MAP_FIXED_NOREPLACE`, so both branches are register-neutral.
+  `OsuArgonSkinTransformer.GetDrawableComponent`, the
+  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback, and
+  `Drawable.get_Alpha`.
+- Normal hit circles and slider heads share the same Argon drawable and
+  accent-colour callback. The constructor's boolean is not retained as a bool
+  field; it is reflected in the initial `outerFill.Alpha` value (1 for normal
+  circles, 0 for slider heads). The current diagnostic patch dumps the Alpha
+  getter so the per-instance discriminator can be read using its verified
+  runtime field offset.
+- Circle and slider-head combo alpha are separate settings:
+  `circle_combo_alpha` and `slider_head_combo_alpha`. They will be selected
+  independently from the per-instance discriminator. White border and number
+  are not assigned by the shared accent-colour callback and remain opaque.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -117,8 +120,7 @@ Assembly blocks support typed parameter substitution. Absolute detours use
 RIP-relative indirect jumps; relative detours use 5-byte `jmp rel32` branches
 to a trampoline allocated inside the signed 32-bit reach. Neither jump
 clobbers a general-purpose register. Injected assembly must still preserve
-registers and stack state it modifies and respect the ABI. The Argon alpha
-stub only modifies `xmm3` and does not touch flags or stack memory.
+registers and stack state it modifies and respect the ABI.
 
 See `patches/argon-opacity.patch` for a complete example.
 
