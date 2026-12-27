@@ -1232,7 +1232,7 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
         ).stdout
         unresolved = [
             line.strip() for line in relocations.splitlines()
-            len(line.split()) >= 2
+            if len(line.split()) >= 2
             and re.fullmatch(r"[0-9a-fA-F]+", line.split()[0])
             and line.split()[1].startswith("R_X86_64_")
         ]
