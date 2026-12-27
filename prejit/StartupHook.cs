@@ -29,6 +29,21 @@ public static class StartupHook
 
     public static void Initialize()
     {
+        string prefix = markerPrefix();
+        try
+        {
+            File.Delete(prefix + ".log");
+            if (Environment.GetEnvironmentVariable("OSURP_STARTUP_GATE") == "1")
+            {
+                File.Delete(prefix + ".ready");
+                File.Delete(prefix + ".release");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("could not clear stale startup-hook markers: " + ex.Message);
+        }
+
         LoadPlan();
         AppDomain.CurrentDomain.AssemblyLoad += (_, args) => TryPrepare(args.LoadedAssembly);
 
