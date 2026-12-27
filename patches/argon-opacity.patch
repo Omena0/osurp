@@ -1,25 +1,11 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.4.1"
+version = "1.5.0"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Independently controls Argon hit-circle, slider-head, and slider-body opacity."
-
-[parameters.circle_alpha]
-type = "float"
-default = 0.30
-min = 0.0
-max = 1.0
-description = "Outer-fill opacity for normal Argon hit circles."
-
-[parameters.slider_head_alpha]
-type = "float"
-default = 0.10
-min = 0.0
-max = 1.0
-description = "Outer-fill opacity for Argon slider heads."
+description = "Inspect the shared Argon accent-colour callback before applying opacity to all combo-coloured layers."
 
 [parameters.slider_body_alpha]
 type = "float"
@@ -28,18 +14,16 @@ min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
-# OsuArgonSkinTransformer constructs:
-#   HitCircle            -> ArgonMainCirclePiece(true)
-#   SliderHeadHitCircle  -> ArgonMainCirclePiece(false)
-# In the constructor, this bool directly controls outerFill.Alpha.
-# Replace only the bool-to-float calculation. The stub uses RIP-relative
-# constant loads, does not touch any GPR or stack slot, and keeps the original
-# Alpha setter call. No callback detour or register-save trampoline is used.
+# Both HitCircle and SliderHeadHitCircle use ArgonMainCirclePiece.
+# The same accent-colour callback assigns combo colours to outerFill,
+# outerGradient, innerGradient, innerFill, kiaiContainer and flash.
+# The number and border are assigned separately and must remain opaque.
+# Dump the callback to identify the native colour argument path exactly.
 
 [[targets]]
-id = "circle-piece-constructor"
+id = "circle-colour-callback"
 source = "perf-map"
-method_contains = ["ArgonMainCirclePiece", "::.ctor(bool)"]
+method_contains = ["ArgonMainCirclePiece", "<LoadComplete>b__23_1"]
 min_size = 0x100
 
 [[targets]]
@@ -49,26 +33,9 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "circle-and-slider-head-alpha"
-target = "circle-piece-constructor"
-kind = "detour"
-pattern = "45 84 FF 40 0F 95 C7 40 0F B6 FF C5 F8 57 C0 C5 FA 2A C7"
-overwrite = 19
-already_pattern = "FF 25 00 00 00 00 ?? ?? ?? ?? ?? ?? ?? ??"
-asm = """
-    test r15b, r15b
-    jnz .Lcircle_alpha
-    movss xmm0, DWORD PTR [rip + .Lslider_head_alpha]
-    jmp .Lalpha_values_end
-.Lcircle_alpha:
-    movss xmm0, DWORD PTR [rip + .Lcircle_alpha_value]
-    jmp .Lalpha_values_end
-.Lslider_head_alpha:
-    .long ${slider_head_alpha:f32bits}
-.Lcircle_alpha_value:
-    .long ${circle_alpha:f32bits}
-.Lalpha_values_end:
-"""
+id = "inspect-circle-colour-callback"
+target = "circle-colour-callback"
+kind = "dump"
 
 [[operations]]
 id = "slider-body-alpha-092"
