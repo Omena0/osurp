@@ -12,16 +12,21 @@ python3 "$ROOT/fetch_profiler_sdk.py"
 mkdir -p "$OUT"
 
 CXX="${CXX:-}"
+
 if [[ -z "$CXX" ]]; then
     CXX="$(command -v clang++ || command -v c++ || true)"
 fi
-if [[ -z "$CXX" ]] || ! command -v "$CXX" >/dev/null 2>&1; then
-    echo "error: OSURP's native profiler requires a C++17 compiler (g++ or clang++)." >&2
+
+if ! command -v "${CXX%% *}" >/dev/null 2>&1; then
+    echo "error: C++ compiler not found: $CXX" >&2
     exit 1
 fi
 
+read -r -a CXX_CMD <<< "$CXX"
+
 echo "[build] Compiling OSURP native CoreCLR profiler with $CXX"
-"$CXX" \
+
+"${CXX_CMD[@]}" \
     -std=c++17 -O2 -fPIC -fms-extensions -pthread \
     -DBIT64 -DPAL_STDCPP_COMPAT -DPLATFORM_UNIX -DHOST_64BIT \
     -Wno-pragma-pack -Wno-int-to-pointer-cast \
