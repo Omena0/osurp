@@ -32,7 +32,7 @@ Run:
 
     py osurp.py --validate
 
-CI additionally runs generic engine tests for strict schema validation, assembler relocation rejection, executable mapping checks, ptrace attach/detach, remote syscalls, W^X memory-protection transitions, and signal redelivery. It also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
+CI runs generic engine tests covering strict patch-schema validation (including integer bounds, RIP-relative expectation encodings, and expected-byte guards), non-empty pre-JIT plan generation, launch-command resolution, executable mapping checks, x86-64 instruction-boundary validation, assembler relocation rejection, ptrace attach/detach cleanup, queued signal redelivery, remote syscalls, and W^X memory-protection transitions. The suite includes a live child-process integration test for ptrace and remote memory operations. CI also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 
 ## Native patch authoring principles
 

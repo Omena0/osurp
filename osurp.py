@@ -60,7 +60,7 @@ MAP_ANONYMOUS = 0x20
 MAP_FIXED_NOREPLACE = 0x100000
 WORD_SIZE = ctypes.sizeof(ctypes.c_long)
 WORD_MASK = (1 << (WORD_SIZE * 8)) - 1
-PENDING_SIGNALS: dict[int, int] = {}
+PENDING_SIGNALS: dict[int, list[int]] = {}
 
 PLACEHOLDER_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):(f32bits|f32|u32|i32|u64|hex)\}")
 
@@ -514,22 +514,53 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                             raise ValueError(f"operation {operation['id']!r}: signed must be a boolean")
                         parsed_integer.to_bytes(width, "little", signed=signed)
 
-                if "expect" in operation and (
-                    not isinstance(operation["expect"], list)
-                    or not all(type(value) in (int, float) and math.isfinite(value) for value in operation["expect"])
-                ):
-                    raise ValueError(f"operation {operation['id']!r}: expect must be an array of finite numbers")
+                if "expect" in operation:
+                    expectations = operation["expect"]
+                    if not isinstance(expectations, list):
+                        raise ValueError(f"operation {operation['id']!r}: expect must be an array")
+                    if kind == "rip-float":
+                        for expected in expectations:
+                            parsed = parse_float(expected, f"operation {operation['id']!r} expectation")
+                            try:
+                                struct.pack("<f", parsed)
+                            except (OverflowError, struct.error) as exc:
+                                raise ValueError(f"operation {operation['id']!r}: expectation is outside float32 range") from exc
+                    elif kind == "rip-int":
+                        for expected in expectations:
+                            parsed = int(expected, 0) if isinstance(expected, str) else require_int(
+                                expected, f"operation {operation['id']!r} expectation"
+                            )
+                            try:
+                                parsed.to_bytes(width, "little", signed=signed)
+                            except OverflowError as exc:
+                                raise ValueError(
+                                    f"operation {operation['id']!r}: expectation {expected!r} is outside "
+                                    f"the {width * 8}-bit {'signed' if signed else 'unsigned'} range"
+                                ) from exc
                 if "already_pattern_offset" in operation:
-                    require_int(operation["already_pattern_offset"], f"operation {operation['id']!r} already_pattern_offset")
+                    require_int(operation["already_pattern_offset"], f"operation {operation['id']!r} already_pattern_offset", minimum=0)
                 if "expect_bytes" in operation:
                     if not isinstance(operation["expect_bytes"], str):
                         raise ValueError(f"operation {operation['id']!r}: expect_bytes must be a hex string")
                     try:
-                        bytes.fromhex(operation["expect_bytes"])
+                        expected_bytes = bytes.fromhex(operation["expect_bytes"])
                     except ValueError as exc:
                         raise ValueError(f"operation {operation['id']!r}: invalid expect_bytes: {exc}") from exc
+                    if kind == "write":
+                        expected_length = len(parse_hex_template(operation["bytes"], default_parameters))
+                    elif kind == "float":
+                        expected_length = 4
+                    elif kind == "fill":
+                        expected_length = operation["length"]
+                    else:
+                        raise ValueError(f"operation {operation['id']!r}: expect_bytes is only valid for write, float, and fill")
+                    if len(expected_bytes) != expected_length:
+                        raise ValueError(
+                            f"operation {operation['id']!r}: expect_bytes has {len(expected_bytes)} bytes; "
+                            f"expected {expected_length}"
+                        )
                 if kind in {"write", "float", "fill"} or (kind == "dump" and "offset" in operation):
-                    require_int(operation["offset"], f"operation {operation['id']!r} offset")
+                    require_int(operation["offset"], f"operation {operation['id']!r} offset", minimum=0)
                 if kind == "dump" and "length" in operation:
                     require_int(operation["length"], f"operation {operation['id']!r} length", minimum=1)
             unknown_config = set(patch_config) - {"enabled"} - set(parameters)
@@ -826,16 +857,26 @@ def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
     return result
 
 
-def process_start_time(pid: int) -> int:
-    """Return Linux /proc starttime, robust to spaces and parentheses in comm."""
+def process_stat_fields(pid: int) -> list[str]:
     stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
     closing = stat.rfind(")")
     if closing < 0:
         raise RuntimeError(f"malformed /proc/{pid}/stat")
-    fields = stat[closing + 2:].split()
+    return stat[closing + 2:].split()
+
+
+def process_start_time(pid: int) -> int:
+    """Return Linux /proc starttime, robust to spaces and parentheses in comm."""
+    fields = process_stat_fields(pid)
     if len(fields) <= 19:
         raise RuntimeError(f"incomplete /proc/{pid}/stat")
     return int(fields[19])
+
+
+def process_is_stopped(pid: int) -> bool:
+    """Return whether the process was already in a job-control stop."""
+    fields = process_stat_fields(pid)
+    return bool(fields and fields[0] in {"T", "t"})
 
 
 def verify_process_identity(pid: int, expected_start_time: int, expected_session: str) -> None:
@@ -880,9 +921,11 @@ def target_matches(target: dict[str, Any], name: str) -> bool:
     raise ValueError(f"target {target.get('id')!r} needs method, method_contains, or method_regex")
 
 
-def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[str, dict[str, Any]]]) -> dict[str, tuple[int, int, int, Path, str]]:
-    """Find targets across all loaded patches; IDs are namespaced by patch ID."""
-    found: dict[str, tuple[int, int, int, Path, str]] = {}
+def find_target_entries(
+    session_id: str, started_ns: int, targets: list[tuple[str, dict[str, Any]]]
+) -> dict[str, tuple[int, int, int, int, Path, str]]:
+    """Find targets and bind each address to the process identity observed at discovery."""
+    found: dict[str, tuple[int, int, int, int, Path, str]] = {}
     for path in Path("/tmp").glob("perf-*.map"):
         try:
             stat = path.stat()
@@ -894,7 +937,11 @@ def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[st
         if not match:
             continue
         pid = int(match.group(1))
-        if not Path(f"/proc/{pid}").exists() or read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
+        try:
+            if read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
+                continue
+            discovered_start_time = process_start_time(pid)
+        except (OSError, ValueError, RuntimeError):
             continue
         entries = parse_perf_map(path)
         for patch_id, target in targets:
@@ -927,7 +974,7 @@ def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[st
                     )
                 selected = matches[0] if selection == "first" else matches[-1]
                 address, size, name = selected
-                found[key] = (pid, address, size, path, name)
+                found[key] = (pid, discovered_start_time, address, size, path, name)
     return found
 
 
@@ -1041,21 +1088,97 @@ def list_tids(pid: int) -> set[int]:
         return set()
 
 
-def detach_all(libc, tids: list[int], signal_to_deliver: int | None = None) -> list[str]:
-    """Detach every traced thread and report failures to the caller."""
-    errors: list[str] = []
-    for tid in reversed(tids):
-        deliver = PENDING_SIGNALS.get(tid, 0) if signal_to_deliver is None else signal_to_deliver
+def request_process_stop(libc, pid: int, tids: list[int]) -> list[str]:
+    """Stop the process, falling back to thread-directed SIGSTOP delivery."""
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        return []
+    except ProcessLookupError:
+        return []
+    except OSError as process_error:
+        errors = [f"process-wide SIGSTOP: {process_error}"]
+    for tid in tids:
         try:
-            ptrace_call(libc, PTRACE_DETACH, tid, data=deliver)
-            PENDING_SIGNALS.pop(tid, None)
+            queue_thread_signal(libc, pid, tid, signal.SIGSTOP)
         except OSError as exc:
             if exc.errno not in (errno.ESRCH, errno.ECHILD):
+                errors.append(f"TID {tid} SIGSTOP: {exc}")
+    return errors
+
+
+def queue_thread_signal(libc, pid: int, tid: int, sig: int) -> None:
+    """Queue a signal for one Linux thread after it has been detached."""
+    # SYS_tgkill is stable on the only supported architecture (Linux x86-64).
+    ctypes.set_errno(0)
+    result = libc.syscall(234, pid, tid, sig)
+    error = ctypes.get_errno()
+    if result == -1:
+        raise OSError(error, os.strerror(error), f"tgkill(pid={pid}, tid={tid}, signal={sig})")
+
+
+def detach_all(
+    libc, tids: list[int], signal_to_deliver: int | None = None, *, pid: int | None = None
+) -> list[str]:
+    """Detach traced threads, redeliver interrupted signals, and report every failure.
+
+    PTRACE_DETACH can inject one signal. Additional interrupted signals are
+    queued thread-directed immediately after a successful detach.
+    """
+    errors: list[str] = []
+    for tid in reversed(tids):
+        pending = PENDING_SIGNALS.get(tid, [])
+        deliver = pending[0] if signal_to_deliver is None and pending else (
+            0 if signal_to_deliver is None else signal_to_deliver
+        )
+        detached_task_start = None
+        if signal_to_deliver is None and len(pending) > 1:
+            try:
+                detached_task_start = process_start_time(tid)
+            except (OSError, ValueError, RuntimeError) as exc:
+                if isinstance(exc, ProcessLookupError) or (
+                    isinstance(exc, OSError) and exc.errno == errno.ENOENT
+                ):
+                    PENDING_SIGNALS.pop(tid, None)
+                else:
+                    errors.append(f"TID {tid}: cannot verify identity before queued signal redelivery: {exc}")
+                continue
+        try:
+            ptrace_call(libc, PTRACE_DETACH, tid, data=deliver)
+        except OSError as exc:
+            if exc.errno in (errno.ESRCH, errno.ECHILD):
+                # The traced task no longer exists. Never let its signals leak
+                # into a future task if Linux later reuses this TID.
+                PENDING_SIGNALS.pop(tid, None)
+            else:
                 errors.append(f"TID {tid}: {exc}")
+            continue
+
+        PENDING_SIGNALS.pop(tid, None)
+        if signal_to_deliver is not None or len(pending) <= 1:
+            continue
+        if pid is None:
+            errors.append(f"TID {tid}: cannot redeliver queued signals without the process ID")
+            continue
+        if detached_task_start is not None:
+            try:
+                if process_start_time(tid) != detached_task_start:
+                    errors.append(f"TID {tid}: task identity changed after detach; queued signals were not sent")
+                    continue
+            except (OSError, ValueError, RuntimeError):
+                # The original task exited after detach; do not risk signaling
+                # a newly-created task that reused its numeric TID.
+                continue
+        for queued_signal in pending[1:]:
+            try:
+                queue_thread_signal(libc, pid, tid, queued_signal)
+            except OSError as exc:
+                if exc.errno not in (errno.ESRCH, errno.ECHILD):
+                    errors.append(f"TID {tid} signal {queued_signal}: {exc}")
     return errors
 
 
 def attach_all_threads(libc, pid: int) -> list[int]:
+    was_stopped = process_is_stopped(pid)
     attached: list[int] = []
     attached_set: set[int] = set()
     stable = 0
@@ -1068,9 +1191,11 @@ def attach_all_threads(libc, pid: int) -> list[int]:
             for tid in pending:
                 try:
                     ptrace_call(libc, PTRACE_ATTACH, tid)
-                    wait_for_stop(tid)
+                    # Track immediately: wait_for_stop can fail after ATTACH
+                    # has succeeded, and cleanup must still detach this TID.
                     attached.append(tid)
                     attached_set.add(tid)
+                    wait_for_stop(tid)
                 except OSError as exc:
                     if exc.errno == errno.ESRCH:
                         continue
@@ -1087,15 +1212,23 @@ def attach_all_threads(libc, pid: int) -> list[int]:
             time.sleep(0.02)
         raise TimeoutError("could not stop all target threads within 15 seconds")
     except Exception as original_error:
-        detach_errors = detach_all(libc, attached)
+        detach_errors = detach_all(libc, attached, pid=pid)
         if detach_errors:
-            try:
-                os.kill(pid, signal.SIGSTOP)
-            except OSError:
-                pass
-            retry_errors = detach_all(libc, attached)
-            details = "; ".join(detach_errors + retry_errors)
-            raise RuntimeError(f"failed to detach partially attached target threads: {details}") from original_error
+            # No memory transaction has started, but do not leave a partially
+            # traced process. Stop it, retry with SIGSTOP overriding queued
+            # signals, and resume only after every TID is detached.
+            detach_errors.extend(request_process_stop(libc, pid, attached))
+            retry_errors = detach_all(libc, attached, signal_to_deliver=signal.SIGSTOP, pid=pid)
+            if retry_errors:
+                details = "; ".join(detach_errors + retry_errors)
+                raise RuntimeError(f"failed to detach partially attached target threads; target left stopped: {details}") from original_error
+            if not was_stopped:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    raise original_error
+                except OSError as resume_error:
+                    raise RuntimeError(f"threads detached, but could not resume target after attach cleanup: {resume_error}") from original_error
         raise
 
 
@@ -1149,7 +1282,7 @@ def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tupl
         ptrace_call(libc, PTRACE_SINGLESTEP, tid)
         stop_signal = wait_for_stop(tid)
         if stop_signal != signal.SIGTRAP:
-            PENDING_SIGNALS[tid] = stop_signal
+            PENDING_SIGNALS.setdefault(tid, []).append(stop_signal)
             raise RuntimeError(
                 f"remote syscall single-step was interrupted by "
                 f"{signal.Signals(stop_signal).name}; signal will be redelivered"
@@ -1740,28 +1873,30 @@ def apply_target_patch(
                         f"[warning] could not release unused trampoline 0x{address:x}: {exc}",
                         file=sys.stderr,
                     )
+        detach_errors: list[str] = []
         if safe_to_resume:
-            detach_errors = detach_all(libc, tids)
+            detach_errors = detach_all(libc, tids, pid=pid)
             if detach_errors:
                 safe_to_resume = False
                 print("[critical] one or more threads could not be detached: " + "; ".join(detach_errors), file=sys.stderr)
 
         if not safe_to_resume:
-            # SIGSTOP is process-wide, including threads detached earlier in cleanup.
-            try:
-                os.kill(pid, signal.SIGSTOP)
-            except ProcessLookupError:
-                pass
-            except OSError as exc:
-                print(f"[critical] could not stop target PID {pid}: {exc}", file=sys.stderr)
+            # Never redeliver saved SIGCONT while trying to leave unsafe code
+            # stopped. The process-wide stop covers threads already detached;
+            # PTRACE_DETACH injects SIGSTOP into any thread still traced.
+            detach_errors.extend(request_process_stop(libc, pid, tids))
             print(
-                "[critical] target must remain stopped because rollback, page protections, "
+                "[critical] target left stopped because rollback, page protections, "
                 "or ptrace detachment could not be verified",
                 file=sys.stderr,
             )
-            detach_errors = detach_all(libc, tids)
-            if detach_errors:
-                print("[critical] ptrace detach still failed: " + "; ".join(detach_errors), file=sys.stderr)
+            final_detach_errors = detach_all(
+                libc, tids, signal_to_deliver=signal.SIGSTOP, pid=pid
+            )
+            if final_detach_errors:
+                details = "; ".join(detach_errors + final_detach_errors)
+                raise RuntimeError(f"target left stopped; ptrace cleanup failed: {details}")
+            raise RuntimeError("target left stopped because patch cleanup could not be verified")
 
 
 def helper_main(args: list[str]) -> int:
@@ -1789,7 +1924,8 @@ def helper_main(args: list[str]) -> int:
 
 def run_privileged_patch(
     pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
-    session_id: str, extra_parameters: dict[str, Any] | None = None,
+    session_id: str, expected_start_time: int,
+    extra_parameters: dict[str, Any] | None = None,
 ) -> int:
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
     all_parameters = dict(patch.parameters)
@@ -1805,11 +1941,6 @@ def run_privileged_patch(
         pairs.append(f"{key} = {rendered}")
     params_toml = "\n".join(pairs)
     prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    try:
-        expected_start_time = process_start_time(pid)
-    except (OSError, ValueError, RuntimeError) as exc:
-        print(f"[stale] target PID {pid} exited before worker launch: {exc}", file=sys.stderr)
-        return 1
     command = prefix + [sys.executable, str(Path(__file__).resolve()), "--_worker",
                         str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
                         params_toml, patch.content_sha256, str(expected_start_time), session_id]
@@ -1982,7 +2113,7 @@ def main() -> int:
 
     failed = False
     done: set[tuple[str, str]] = set()
-    resolved_entries: dict[str, tuple[int, int, int, Path, str]] = {}
+    resolved_entries: dict[str, tuple[int, int, int, int, Path, str]] = {}
     targets_for_lookup = [(patch.patch_id, target) for patch, target in all_targets]
     deadline = time.monotonic() + timeout
     last_notice = 0.0
@@ -2046,7 +2177,7 @@ def main() -> int:
             if entry is None:
                 continue
 
-            pid, address, size, map_path, method_name = entry
+            pid, discovered_start_time, address, size, map_path, method_name = entry
             if pid not in profiler_ready_pids:
                 continue
 
@@ -2086,11 +2217,14 @@ def main() -> int:
             for dependency in dependencies:
                 dependency_entry = resolved_entries[f"{patch.patch_id}/{dependency}"]
                 extra_name = "_target_" + dependency.replace("-", "_")
-                extra_parameters[extra_name] = dependency_entry[1]
+                extra_parameters[extra_name] = dependency_entry[2]
 
             print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
             print(f"         {method_name}")
-            rc = run_privileged_patch(pid, address, size, patch, target["id"], session_id, extra_parameters)
+            rc = run_privileged_patch(
+                pid, address, size, patch, target["id"], session_id,
+                discovered_start_time, extra_parameters,
+            )
             if rc == 0:
                 done.add(key)
                 del pending[key]
