@@ -1,6 +1,6 @@
 # OSURP
 
-**OSURP** is a declarative runtime patch loader for Linux x86-64 applications running on .NET CoreCLR.
+**OSURP** is a declarative runtime patch loader for Linux x86-64 applications running on .NET 10 CoreCLR.
 
 It discovers JIT-compiled methods from CoreCLR perf maps and applies patch files to the running process. Patch files define the target methods, startup pre-JIT requirements, parameters, byte signatures, memory writes, and assembled detours. The patch engine itself contains no target-application method names or rendering-specific behavior.
 
