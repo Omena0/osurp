@@ -2226,6 +2226,15 @@ def main() -> int:
         operation.get("kind") == "watch"
         for patch in patches for operation in patch.document["operations"]
     )
+    if monitor_enabled and os.geteuid() != 0:
+        # Workers and the detached watcher both use sudo -n. Authenticate once
+        # while stdin is still interactive so neither can fail after patching.
+        try:
+            auth = subprocess.run(["sudo", "-v"], check=False)
+        except OSError as exc:
+            fail(f"could not authenticate sudo for memory monitoring: {exc}")
+        if auth.returncode != 0:
+            fail("sudo authentication failed; memory monitoring requires elevated privileges")
     debug_manifest = None
     if monitor_enabled:
         manifest_fd, manifest_name = tempfile.mkstemp(prefix="osurp-watch-", suffix=".jsonl", dir="/tmp")
