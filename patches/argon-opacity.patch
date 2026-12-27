@@ -1,20 +1,20 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.9.0"
+version = "1.9.1"
 format = 1
 enabled = true
 author = "Omena0"
 description = "Independently configures combo-coloured hit-circle layers and the moving Argon slider ball."
 
-[parameters.circle_combo_alpha]
+[parameters.circle_alpha]
 type = "float"
 default = 0.15
 min = 0.0
 max = 1.0
 description = "Alpha multiplier for combo-coloured hit-circle layers (including slider start circles)."
 
-[parameters.slider_ball_combo_alpha]
+[parameters.slider_ball_alpha]
 type = "float"
 default = 0.15
 min = 0.0
@@ -47,7 +47,7 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "circle-combo-alpha"
+id = "circle-alpha"
 target = "circle-colour-callback"
 kind = "relative-detour"
 pattern = "C5 FA 10 5D 2C"
@@ -60,7 +60,7 @@ vmovss xmm3, DWORD PTR [rbp + 0x2c]
 vmulss xmm3, xmm3, DWORD PTR [rip + .Lcircle_alpha]
 .align 4
 .Lcircle_alpha:
-.long ${circle_combo_alpha:f32bits}
+.long ${circle_alpha:f32bits}
 """
 
 [[operations]]
