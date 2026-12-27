@@ -26,13 +26,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_GAME_DIR = Path.home() / "osu"
 DEFAULT_PATCH_DIR = BASE_DIR / "patches"
 DEFAULT_CONFIG = BASE_DIR / "osurp.toml"
 POLL_INTERVAL = 0.02
 WAIT_TIMEOUT = 30 * 60
+PROFILER_CLSID = "{A8D4A26E-4F03-4A98-B1A7-6B63D298EC41}"
 
 # Linux x86_64 ptrace and syscall definitions.
 PTRACE_WALL = 0x40000000
@@ -307,6 +308,42 @@ def ensure_startup_hook() -> Path:
         fail(f"startup hook build succeeded but did not produce {assembly}")
     return assembly.resolve()
 
+ 
+
+def ensure_native_profiler() -> Path:
+    """Build the native CoreCLR profiler that re-enables managed startup hooks."""
+    project_dir = BASE_DIR / "prejit" / "native"
+    build_script = project_dir / "build.sh"
+    library = project_dir / "out" / "libOSURP.Profiler.so"
+    sources = [
+        build_script,
+        project_dir / "profiler.cpp",
+        project_dir / "fetch_profiler_sdk.py",
+    ]
+    newest_source = max((p.stat().st_mtime_ns for p in sources if p.exists()), default=0)
+    if library.is_file() and library.stat().st_mtime_ns >= newest_source:
+        return library.resolve()
+
+    if not build_script.is_file():
+        fail(f"native profiler build script is missing: {build_script}")
+    if shutil.which("bash") is None:
+        fail("OSURP's native profiler requires bash.")
+    print("[build] Compiling OSURP native CoreCLR profiler...")
+    result = subprocess.run(
+        ["bash", str(build_script)],
+        text=True,
+        capture_output=True,
+    )
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.returncode != 0:
+        if result.stderr:
+            print(result.stderr.rstrip(), file=sys.stderr)
+        fail(f"failed to build native profiler (exit {result.returncode})")
+    if not library.is_file():
+        fail(f"native profiler build succeeded but did not produce {library}")
+    return library.resolve()
+
 
 def read_process_environment(pid: int) -> dict[str, str]:
     try:
@@ -338,19 +375,31 @@ def find_running_osu_instances() -> list[int]:
     return sorted(set(found))
 
 
-def process_has_osurp_environment(pid: int, startup_hook: Path) -> tuple[bool, str]:
+def process_has_osurp_environment(
+    pid: int, startup_hook: Path, native_profiler: Path,
+) -> tuple[bool, str]:
     env = read_process_environment(pid)
     required = {
         "DOTNET_PerfMapEnabled": "3",
         "DOTNET_TieredCompilation": "0",
         "DOTNET_ReadyToRun": "0",
+        "CORECLR_ENABLE_PROFILING": "1",
+        "CORECLR_PROFILER": PROFILER_CLSID,
     }
     for key, expected in required.items():
         if env.get(key) != expected:
             return False, f"{key} is not set to {expected}"
+
+    profiler_path = str(native_profiler.resolve())
+    if env.get("CORECLR_PROFILER_PATH_64") != profiler_path:
+        return False, "OSURP native CoreCLR profiler is not configured"
     hook_paths = env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep)
     if str(startup_hook.resolve()) not in hook_paths:
-        return False, "OSURP pre-JIT startup hook is not loaded"
+        return False, "OSURP managed pre-JIT startup hook is not configured"
+    profiler_ready = Path(f"/tmp/osurp-profiler-{pid}.ready")
+    if not profiler_ready.is_file():
+        return False, f"native profiler has not enabled startup hooks ({profiler_ready} is missing)"
+
     perf_map = Path(f"/tmp/perf-{pid}.map")
     if not perf_map.is_file():
         return False, f"{perf_map} does not exist (JIT perf maps are not enabled for this process)"
@@ -984,13 +1033,14 @@ def main() -> int:
         fail("timeout and poll interval must be positive")
 
     startup_hook = ensure_startup_hook()
+    native_profiler = ensure_native_profiler()
     running = find_running_osu_instances()
     if len(running) > 1:
         fail("multiple osu! instances are running; close the extras so OSURP can select one unambiguously")
     app: subprocess.Popen | None = None
     if running:
         launcher_pid = running[0]
-        instrumented, reason = process_has_osurp_environment(launcher_pid, startup_hook)
+        instrumented, reason = process_has_osurp_environment(launcher_pid, startup_hook, native_profiler)
         if not instrumented:
             fail(
                 f"osu! is already running (PID {launcher_pid}) but is not OSURP-instrumented: {reason}. "
@@ -1010,6 +1060,10 @@ def main() -> int:
             "DOTNET_TieredCompilation": "0",
             "DOTNET_ReadyToRun": "0",
             "OSURP_STARTUP_GATE": "1",
+            "CORECLR_ENABLE_PROFILING": "1",
+            "CORECLR_PROFILER": PROFILER_CLSID,
+            "CORECLR_PROFILER_PATH": str(native_profiler),
+            "CORECLR_PROFILER_PATH_64": str(native_profiler),
         })
         hook_paths = [p for p in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if p]
         if str(startup_hook) not in hook_paths:
@@ -1018,13 +1072,14 @@ def main() -> int:
         started_ns = time.time_ns()
         print(f"[launch] {appimage}")
         print(f"[pre-jit] {startup_hook}")
+        print(f"[profiler] {native_profiler} ({PROFILER_CLSID})")
         print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets (including discovery dependencies)")
         app = subprocess.Popen([str(appimage)], cwd=str(appimage.parent), env=env)
         launcher_pid = app.pid
         print(f"[process] AppImage launcher PID {launcher_pid}")
 
     print("[watch] Each JIT target is discovered and patched independently.")
-    print("[watch] The startup hook pre-JITs known methods before gameplay, avoiding first-object opacity races.\n")
+    print("[watch] The native profiler enables managed startup hooks in memory; the hook pre-JITs target methods before gameplay.\n")
 
     failed = False
     done: set[tuple[str, str]] = set()
@@ -1034,8 +1089,36 @@ def main() -> int:
     last_notice = 0.0
     last_sudo_refresh = time.monotonic()
     launcher_exit_reported = False
+    bootstrap_started = time.monotonic()
+    profiler_ready_pids: set[int] = set()
+    gate_wait_started: dict[int, float] = {}
 
     while pending and time.monotonic() < deadline:
+        now = time.monotonic()
+        # Do not patch any JIT method until the native profiler has successfully
+        # re-enabled the managed startup-hook provider for that CoreCLR process.
+        for pid in find_running_osu_instances():
+            if not process_is_related(pid, launcher_pid):
+                continue
+            marker = Path(f"/tmp/osurp-profiler-{pid}.ready")
+            if marker.is_file():
+                profiler_ready_pids.add(pid)
+            elif now - bootstrap_started >= 20:
+                log_path = Path(f"/tmp/osurp-profiler-{pid}.log")
+                log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no profiler log>"
+                print(
+                    f"[error] native profiler did not enable managed startup hooks for PID {pid}; "
+                    f"see {log_path}",
+                    file=sys.stderr,
+                )
+                if log_text:
+                    print(log_text, file=sys.stderr)
+                failed = True
+                pending.clear()
+                break
+        if not pending:
+            break
+
         entries = find_target_entries(launcher_pid, started_ns, targets_for_lookup)
         resolved_entries.update(entries)
 
@@ -1046,6 +1129,30 @@ def main() -> int:
                 continue
 
             pid, address, size, map_path, method_name = entry
+            if pid not in profiler_ready_pids:
+                continue
+
+            # StartupHook writes this marker only after pre-JITting all Argon
+            # methods and entering its startup gate. Applying earlier would
+            # reintroduce the first-object race this bootstrap is intended to fix.
+            startup_ready = Path(f"/tmp/osurp-prejit-{pid}.ready")
+            if not startup_ready.is_file():
+                gate_wait_started.setdefault(pid, now)
+                if now - gate_wait_started[pid] >= 75:
+                    log_path = Path(f"/tmp/osurp-prejit-{pid}.log")
+                    log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no startup-hook log>"
+                    print(
+                        f"[error] managed startup hook did not engage its pre-JIT gate for PID {pid}; "
+                        f"see {log_path}",
+                        file=sys.stderr,
+                    )
+                    if log_text:
+                        print(log_text, file=sys.stderr)
+                    failed = True
+                    pending.clear()
+                    break
+                continue
+
             dependencies = target.get("requires", [])
             unresolved = [
                 dependency for dependency in dependencies
