@@ -430,7 +430,7 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     "float": {"offset", "value", "expect_bytes"},
                     "fill": {"offset", "length", "byte", "expect_bytes"},
                     "dump": {"offset", "length"},
-                    "watch": {"offset", "length", "output", "fields", "value_type", "max_events", "ip_offset", "ip_length"},
+                    "watch": {"offset", "length", "output", "fields", "value_type", "max_events", "ip_offset", "ip_length", "value_equals", "value_min", "value_max"},
                 }
                 reject_unknown_fields(
                     operation,
@@ -460,6 +460,27 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         raise ValueError(f"operation {operation['id']!r}: unsupported value_type {value_type!r}")
                     if value_type != "bytes" and length < value_sizes[value_type]:
                         raise ValueError(f"operation {operation['id']!r}: length is too short for value_type {value_type!r}")
+                    if value_type == "bytes":
+                        if any(key in operation for key in ("value_min", "value_max")):
+                            raise ValueError(f"operation {operation['id']!r}: numeric filters require a numeric value_type")
+                        if "value_equals" in operation:
+                            if not isinstance(operation["value_equals"], str):
+                                raise ValueError(f"operation {operation['id']!r}: bytes value_equals must be a hex string")
+                            try:
+                                bytes.fromhex(operation["value_equals"])
+                            except ValueError as exc:
+                                raise ValueError(f"operation {operation['id']!r}: value_equals is not valid hex") from exc
+                    else:
+                        is_float = value_type in {"f32", "f64"}
+                        for key in ("value_equals", "value_min", "value_max"):
+                            if key not in operation:
+                                continue
+                            if is_float:
+                                operation[key] = parse_float(operation[key], f"operation {operation['id']!r} {key}")
+                            else:
+                                operation[key] = require_int(operation[key], f"operation {operation['id']!r} {key}")
+                        if "value_min" in operation and "value_max" in operation and operation["value_min"] > operation["value_max"]:
+                            raise ValueError(f"operation {operation['id']!r}: value_min exceeds value_max")
                     fields = operation.get("fields", [
                         "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
                         "address", "watch_address", "watch_size", "value_hex",
@@ -1648,6 +1669,7 @@ def build_writes_for_target(
                 ]),
                 "value_type": op.get("value_type", "bytes"),
                 "max_events": int(op.get("max_events", 0)),
+                **{key: op[key] for key in ("value_equals", "value_min", "value_max") if key in op},
                 **({"ip_offset": int(op["ip_offset"]), "ip_length": int(op["ip_length"])}
                    if "ip_offset" in op else {}),
             })
