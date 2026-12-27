@@ -1,4 +1,4 @@
-"""Linux x86-64 write-watchpoint monitor used by OSURP.
+"""Linux x86-64 read/write-watchpoint monitor used by OSURP.
 
 The kernel implements these as per-thread hardware debug-register breakpoints.
 A process can use at most four simultaneously; ranges are coalesced before
@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 PERF_TYPE_BREAKPOINT = 5
+HW_BREAKPOINT_R = 1
 HW_BREAKPOINT_W = 2
+HW_BREAKPOINT_RW = HW_BREAKPOINT_R | HW_BREAKPOINT_W
 PERF_EVENT_IOC_ENABLE = 0x2400
 PERF_EVENT_IOC_DISABLE = 0x2401
 PERF_EVENT_IOC_RESET = 0x2403
@@ -103,7 +105,7 @@ def _open_event(tid: int, address: int, length: int) -> tuple[int, mmap.mmap]:
     attr.sample_type = SAMPLE_TYPE
     attr.flags = (1 << 0) | (1 << 5) | (1 << 6)  # disabled, exclude kernel, exclude hypervisor
     attr.wakeup_events = 1
-    attr.bp_type = HW_BREAKPOINT_W
+    attr.bp_type = HW_BREAKPOINT_RW
     attr.config1 = address
     attr.config2 = length
     libc = ctypes.CDLL(None, use_errno=True)
@@ -337,7 +339,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             "value_hex": raw.hex(),
                             "value": value,
                             "value_type": entry["value_type"],
-                            "access": "write",
+                            "access": "read_or_write",
                             "watch_id": entry["id"],
                         }
                         emit(entry, payload)
