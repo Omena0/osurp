@@ -836,7 +836,7 @@ def build_writes_for_target(
     for op in target_ops:
         op_id = op.get("id", "<unnamed>")
         kind = op.get("kind")
-        if kind not in {"detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill"}:
+        if kind not in {"detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill", "dump"}:
             raise ValueError(f"operation {op_id}: unsupported kind {kind!r}")
         pattern_text = op.get("pattern")
         matches: list[int] = []
@@ -853,7 +853,23 @@ def build_writes_for_target(
                         print(f"[already] operation {op_id}: detour is already installed")
                         continue
                 raise RuntimeError(f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}")
-        if kind == "detour":
+        if kind == "dump":
+            offset = int(op.get("offset", 0))
+            length = int(op.get("length", target_size - offset))
+            if offset < 0 or length <= 0 or offset + length > target_size:
+                raise ValueError(
+                    f"operation {op_id}: dump range 0x{offset:x}+0x{length:x} "
+                    f"is outside target size 0x{target_size:x}"
+                )
+            safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", op_id)
+            dump_path = Path(tempfile.gettempdir()) / f"osurp-dump-{pid}-{safe_id}.bin"
+            dump_path.write_bytes(code[offset:offset + length])
+            os.chmod(dump_path, 0o644)
+            print(
+                f"[dump] PID {pid}: {target_address + offset:#x}+0x{length:x} "
+                f"-> {dump_path}"
+            )
+        elif kind == "detour":
             offset = matches[0]
             overwrite = int(op["overwrite"])
             if overwrite < 12 or overwrite > target_size - offset:
@@ -940,7 +956,10 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
         writes = build_writes_for_target(pid, tid, syscall_address, target_address, target_size,
                                          operations, parameters, allocations)
         if not writes:
-            print(f"[already] PID {pid}: all operations for this target are already applied")
+            if any(operation.get("kind") == "dump" for operation in operations):
+                print(f"[inspect] PID {pid}: read-only inspection completed; no memory writes")
+            else:
+                print(f"[already] PID {pid}: all operations for this target are already applied")
             return
         # Prevent two patch operations from silently overwriting one another.
         for i, current in enumerate(writes):
