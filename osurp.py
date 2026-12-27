@@ -536,7 +536,7 @@ def diagnose_unresolved_targets(
     """Explain why unresolved methods did not pass perf-map discovery."""
     entries: list[tuple[int, int, int, str]] = []
     for path in Path("/tmp").glob("perf-*.map"):
-        match = re.fullmatch(r"perf-(\\d+)\\.map", path.name)
+        match = re.fullmatch(r"perf-(\d+)\.map", path.name)
         if not match:
             continue
         try:
@@ -1268,7 +1268,7 @@ def main() -> int:
 
                 release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
                 release_path.write_text(
-                    "partial: OSURP startup gate grace period expired\\n", encoding="utf-8"
+                    "partial: OSURP startup gate grace period expired\n", encoding="utf-8"
                 )
                 startup_gate_released.add(pid)
                 print(
@@ -1296,9 +1296,8 @@ def main() -> int:
             print(f"  {patch_id}/{target_id}")
         failed = True
 
-    # Let the startup hook continue only after all discovered patch targets
-    # have been handled. This prevents early skin-component creation from
-    # racing the runtime patch installation.
+    # Ensure every observed startup hook is released, including when no
+    # target was discovered. Missing targets must never hold game startup.
     hook_pids = sorted(
         startup_gate_ready_pids | {entry[0] for entry in resolved_entries.values()}
     )
