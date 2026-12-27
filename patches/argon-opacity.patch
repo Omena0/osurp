@@ -1,11 +1,25 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.3.0"
+version = "1.4.0"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Inspect the Argon circle constructor and tune slider-body opacity. Circle opacity operations are being moved away from the unsafe callback detour."
+description = "Independently controls Argon hit-circle, slider-head, and slider-body opacity."
+
+[parameters.circle_alpha]
+type = "float"
+default = 0.30
+min = 0.0
+max = 1.0
+description = "Outer-fill opacity for normal Argon hit circles."
+
+[parameters.slider_head_alpha]
+type = "float"
+default = 0.10
+min = 0.0
+max = 1.0
+description = "Outer-fill opacity for Argon slider heads."
 
 [parameters.slider_body_alpha]
 type = "float"
@@ -14,11 +28,12 @@ min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
-# The ruleset explicitly distinguishes normal circles from slider heads:
-# HitCircle -> ArgonMainCirclePiece(true)
-# SliderHeadHitCircle -> ArgonMainCirclePiece(false)
-# Inspect the constructor's JIT body so the Alpha assignment can be patched
-# at its source, without detouring the colour callback or saving registers.
+# OsuArgonSkinTransformer constructs:
+#   HitCircle            -> ArgonMainCirclePiece(true)
+#   SliderHeadHitCircle  -> ArgonMainCirclePiece(false)
+# In the constructor, this bool directly controls outerFill.Alpha.
+# Replace only that bool-to-float assignment; no colour callback detour,
+# stack-frame access, or register-save/restore sequence is involved.
 
 [[targets]]
 id = "circle-piece-constructor"
@@ -33,9 +48,22 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "inspect-circle-piece-constructor"
+id = "circle-and-slider-head-alpha"
 target = "circle-piece-constructor"
-kind = "dump"
+kind = "detour"
+pattern = "45 84 FF 40 0F 95 C7 40 0F B6 FF C5 F8 57 C0 C5 FA 2A C7"
+overwrite = 19
+asm = """
+    test r15b, r15b
+    jnz .Lcircle_alpha
+    mov eax, ${slider_head_alpha:f32bits}
+    movd xmm0, eax
+    jmp .Lalpha_ready
+.Lcircle_alpha:
+    mov eax, ${circle_alpha:f32bits}
+    movd xmm0, eax
+.Lalpha_ready:
+"""
 
 [[operations]]
 id = "slider-body-alpha-092"
