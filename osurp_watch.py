@@ -289,7 +289,14 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             low = entry["target_address"] + entry["ip_offset"]
                             if not low <= sample["ip"] < low + entry["ip_length"]:
                                 continue
-                        read_size = min(entry["length"], 8)
+                        value_sizes = {
+                            "u8": 1, "i8": 1, "u16": 2, "i16": 2,
+                            "u32": 4, "i32": 4, "f32": 4,
+                            "u64": 8, "i64": 8, "f64": 8,
+                        }
+                        read_size = min(8, end - address) if entry["value_type"] == "bytes" else value_sizes[entry["value_type"]]
+                        if address + read_size > end:
+                            continue
                         try:
                             memfd = os.open(f"/proc/{pid}/mem", os.O_RDONLY | os.O_CLOEXEC)
                             try:
