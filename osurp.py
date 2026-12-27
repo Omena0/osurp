@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import errno
+import functools
 import json
 import math
 import os
@@ -883,10 +884,11 @@ def mprotect_pages(libc, tid: int, syscall_address: int, pid: int, writes: list[
     changed: list[tuple[int, int]] = []
     try:
         for page, old_prot in sorted(pages.items()):
-            if old_prot & PROT_WRITE:
-                continue
-            # W^X: stop all threads, switch RX/R to RW, patch, then restore.
+            # Always remove execute permission while a page is writable, even
+            # when the target mapping was already RW or RWX.
             new_prot = (old_prot | PROT_READ | PROT_WRITE) & ~PROT_EXEC
+            if new_prot == old_prot:
+                continue
             remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (page, page_size, new_prot))
             changed.append((page, old_prot))
         return changed
@@ -1317,57 +1319,95 @@ def apply_target_patch(pid: int, target_address: int, target_size: int,
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
     if os.geteuid() != 0:
         raise RuntimeError("internal patch worker must run as root")
+
     libc = get_libc()
     tids = attach_all_threads(libc, pid)
     allocations: list[tuple[int, int]] = []
     changed_pages: list[tuple[int, int]] = []
     applied: list[PlannedWrite] = []
+    syscall_address: int | None = None
+    patch_published = False
+    rollback_incomplete = False
     try:
         tid = pid if pid in tids else tids[0]
         syscall_address = find_vdso_syscall(libc, tid, pid)
-        writes = build_writes_for_target(pid, tid, syscall_address, target_address, target_size,
-                                         operations, parameters, allocations)
+        writes = build_writes_for_target(
+            pid, tid, syscall_address, target_address, target_size,
+            operations, parameters, allocations,
+        )
         if not writes:
             if any(operation.get("kind") == "dump" for operation in operations):
                 print(f"[inspect] PID {pid}: read-only inspection completed; no memory writes")
             else:
                 print(f"[already] PID {pid}: all operations for this target are already applied")
             return
-        # Prevent two patch operations from silently overwriting one another.
-        for i, current in enumerate(writes):
-            for other in writes[:i]:
-                if current.address < other.address + len(other.data) and other.address < current.address + len(current.data):
-                    raise RuntimeError(f"overlapping patch operations: {other.label!r} and {current.label!r}")
-        changed_pages = mprotect_pages(libc, tid, syscall_address, pid, [(w.address, w.data) for w in writes])
+
+        # A patch target is one transaction: no two operations may alias bytes.
+        ordered_writes = sorted(writes, key=lambda write: write.address)
+        for previous, current in zip(ordered_writes, ordered_writes[1:]):
+            if current.address < previous.address + len(previous.data):
+                raise RuntimeError(
+                    f"overlapping patch operations: {previous.label!r} and {current.label!r}"
+                )
+
+        changed_pages = mprotect_pages(
+            libc, tid, syscall_address, pid, [(write.address, write.data) for write in writes]
+        )
         try:
             for write in writes:
                 write_remote(libc, tid, write.address, write.data)
                 applied.append(write)
+
             for write in writes:
-                if read_remote(libc, tid, write.address, len(write.data)) != write.data:
+                actual = read_remote(libc, tid, write.address, len(write.data))
+                if actual != write.data:
                     raise RuntimeError(f"verification failed for operation {write.label!r}")
+            patch_published = True
         except Exception:
-            # Best-effort transaction rollback before restoring protections.
+            # Restore every byte already written before any unused relay is freed.
             for write in reversed(applied):
                 try:
                     write_remote(libc, tid, write.address, write.original)
                 except Exception as rollback_error:
-                    print(f"[critical] rollback failed for {write.label}: {rollback_error}", file=sys.stderr)
+                    rollback_incomplete = True
+                    print(
+                        f"[critical] rollback failed for {write.label}: {rollback_error}",
+                        file=sys.stderr,
+                    )
+            if rollback_incomplete:
+                print(
+                    "[critical] retaining trampoline allocations because patched code may still reference them",
+                    file=sys.stderr,
+                )
             raise
+
+        # From this point onward the trampoline is reachable from live JIT code.
         restore_protections(libc, tid, syscall_address, changed_pages)
         changed_pages.clear()
+
         print(f"[applied] PID {pid}: {len(writes)} memory write(s)")
         for write in writes:
             print(f"  {write.label}: 0x{write.address:x} <- {write.data.hex(' ')}")
         for address, size in allocations:
             print(f"  trampoline: 0x{address:x} ({size} bytes allocated)")
     finally:
-        if changed_pages:
+        if changed_pages and syscall_address is not None:
             try:
                 tid = pid if pid in tids else tids[0]
                 restore_protections(libc, tid, syscall_address, changed_pages)
             except Exception as exc:
                 print(f"[critical] could not restore page permissions: {exc}", file=sys.stderr)
+
+        if not patch_published and not rollback_incomplete and syscall_address is not None:
+            tid = pid if pid in tids else tids[0]
+            for address, size in reversed(allocations):
+                try:
+                    remote_syscall(libc, tid, syscall_address, SYS_MUNMAP, (address, size))
+                except Exception as exc:
+                    print(
+                        f"[warning] could not release unused trampoline 0x{address:x}: {exc}",
+                        file=sys.stderr,
+                    )
         detach_all(libc, tids)
 
 
