@@ -11,6 +11,7 @@
 | prejit/native/profiler.cpp | CoreCLR profiler that enables the normal startup-hook mechanism. |
 | prejit/native/build.sh | Native profiler build. |
 | prejit/native/tests/ | Native profiler probe and integration test. |
+| tests/test_engine.py | Generic engine unit and ptrace integration tests. |
 | docs/src/ | fr-docs source pages. |
 | .github/workflows/ | CI and fr-docs Pages deployment. |
 
@@ -31,7 +32,7 @@ Run:
 
     py osurp.py --validate
 
-CI additionally checks Python syntax, patch/config validation, generic launch and parameter behavior, target-declared pre-JIT plan generation, instruction-aligned detour templates, the managed startup-hook build, the native profiler build, and the profiler probe.
+CI additionally runs generic engine tests for strict schema validation, assembler relocation rejection, executable mapping checks, ptrace attach/detach, remote syscalls, W^X memory-protection transitions, and signal redelivery. It also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 
 ## Native patch authoring principles
 
