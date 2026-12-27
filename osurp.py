@@ -2117,7 +2117,7 @@ def main() -> int:
     parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
     parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
-    parser.add_argument("--watch-patches", action="store_true", help="watch every memory range modified by patches and log writes to osurp-debug.jsonl")
+    parser.add_argument("--watch-patches", action="store_true", help="watch every memory range modified by patches and log reads/writes to osurp-debug.jsonl")
     parser.add_argument("--timeout", type=int, help="seconds to wait for JIT targets")
     parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
     parser.add_argument(
