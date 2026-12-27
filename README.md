@@ -39,6 +39,7 @@ game = "~/osu/osu.AppImage"
 patch_dir = "patches"
 timeout = 1800
 poll_interval = 0.02
+startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
@@ -122,6 +123,10 @@ See `patches/argon-opacity.patch` for a complete example.
   constants, temporarily changes page permissions, performs writes, verifies
   them, restores original permissions, and resumes the process.
 - Each target is applied independently as soon as its JIT entry appears.
+- The startup gate holds initial game loading for up to `startup_gate_timeout`
+  seconds (15 by default). If a target is still missing, osu! is released and
+  OSURP continues watching for late JIT entries; the managed hook has a
+  separate fail-open timeout as a fallback.
 - Detour operations can specify `already_pattern` to make repeated OSURP runs
   idempotent.
 - Patches only affect the current process. Restart osu! to restore original code.
