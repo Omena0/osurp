@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import osurp
+import osurp_watch
 
 
 class GenericEngineTests(unittest.TestCase):
@@ -341,6 +342,58 @@ class GenericEngineTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
+
+
+    def test_write_watch_operation_validates_and_loads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'offset = 8\\nlength = 4\\nvalue_type = "u32"\\n'
+                'fields = ["timestamp_ns", "tid", "ip", "value"]\\n'
+                'max_events = 25\\nip_offset = 0\\nip_length = 16\\n',
+                kind="watch",
+            )
+            self.assertEqual(self.load(directory)[0].patch_id, "fixture")
+
+    def test_write_watch_rejects_unknown_value_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'offset = 0\\nlength = 4\\nvalue_type = "string"\\n',
+                kind="watch",
+            )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+    def test_write_watch_requires_both_ip_filter_bounds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            self.write_patch(
+                directory,
+                'offset = 0\\nlength = 4\\nip_offset = 0\\n',
+                kind="watch",
+            )
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.load(directory)
+
+    def test_hardware_watchpoint_chunks_are_aligned_and_cover_range(self):
+        chunks = osurp_watch._chunks(0x1000, 13)
+        self.assertEqual(chunks, [(0x1000, 8), (0x1008, 4), (0x100C, 1)])
+        self.assertEqual(sum(length for _, length in chunks), 13)
+        self.assertTrue(all(address % length == 0 for address, length in chunks))
+
+    def test_watch_manifest_records_pid_and_range(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "watch.jsonl"
+            osurp.append_watch_manifest(path, 123, [{
+                "id": "watch-one", "address": 0x1000, "length": 4,
+                "fields": ["tid"], "value_type": "u32", "max_events": 0,
+            }])
+            record = json.loads(path.read_text().strip())
+            self.assertEqual(record["pid"], 123)
+            self.assertEqual(record["address"], 0x1000)
 
 
 if __name__ == "__main__":
