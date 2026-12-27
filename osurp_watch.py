@@ -317,9 +317,13 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                                     continue
                             elif value != expected:
                                 continue
-                        if entry.get("value_min") is not None and (value is None or value < entry["value_min"]):
+                        if entry.get("value_min") is not None and (
+                            not isinstance(value, (int, float)) or value < entry["value_min"]
+                        ):
                             continue
-                        if entry.get("value_max") is not None and (value is None or value > entry["value_max"]):
+                        if entry.get("value_max") is not None and (
+                            not isinstance(value, (int, float)) or value > entry["value_max"]
+                        ):
                             continue
                         payload = {
                             "timestamp_ns": time.time_ns(),
