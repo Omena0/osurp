@@ -21,9 +21,9 @@ classifiers = [
 
 [project.scripts]
 runtime-patcher = "runtime_patcher.cli:main"
-osurp = "osurp:main"
+osurp = "osurp.cli:main"
 
 [tool.setuptools]
-packages = ["runtime_patcher"]
+packages = ["runtime_patcher", "osurp"]
 include-package-data = true
-py-modules = ["osurp"]
+
