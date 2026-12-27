@@ -220,6 +220,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
     events: dict[int, tuple[int, int, int, mmap.mmap]] = {}
     poller = select.poll()
     active_tids: set[int] = set()
+    startup_logged = False
 
     def emit(entry: dict[str, Any], payload: dict[str, Any]) -> None:
         selected = {field: payload[field] for field in entry["fields"] if field in payload}
@@ -268,6 +269,18 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                 next_scan = now + 0.01
             if not active_tids:
                 break
+            if not startup_logged:
+                status = {
+                    "timestamp_ns": time.time_ns(),
+                    "access": "watcher_started",
+                    "pid": pid,
+                    "threads": len(active_tids),
+                    "watch_ranges": len(entries),
+                    "hardware_slots_per_thread": len(chunks),
+                }
+                for stream in outputs.values():
+                    stream.write(json.dumps(status, separators=(",", ":")) + "\\n")
+                startup_logged = True
             for fd, flags in poller.poll(10):
                 metadata = events.get(fd)
                 if metadata is None:
