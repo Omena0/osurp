@@ -1,0 +1,49 @@
+# Development
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| osurp.py | Generic CLI, patch validation, process discovery, ptrace backend, operations, trampolines, and transaction logic. |
+| patches/*.patch | Declarative target-specific patch definitions. |
+| osurp.toml | Local launch/configuration example and patch parameter values. |
+| prejit/StartupHook.cs | Generic reflection-driven managed pre-JIT startup hook. |
+| prejit/native/profiler.cpp | CoreCLR profiler that enables the normal startup-hook mechanism. |
+| prejit/native/build.sh | Native profiler build. |
+| prejit/native/tests/ | Native profiler probe and integration test. |
+| docs/src/ | fr-docs source pages. |
+| .github/workflows/ | CI and fr-docs Pages deployment. |
+
+## Design boundary
+
+The engine must remain target-agnostic:
+
+- Do not add target assembly names, class names, methods, rendering logic, or application-specific byte signatures to osurp.py.
+- Put JIT method selectors, pre-JIT reflection entries, byte signatures, parameters, and operations in .patch files.
+- Keep the startup hook generic. Its input is the JSON pre-JIT plan generated from enabled patches.
+- Keep runtime bootstrap requirements in the CoreCLR profiler; do not make it aware of individual patches.
+
+A new target-specific patch should normally require only a new patches/name.patch file and optional values in osurp.toml. No engine changes should be necessary.
+
+## Validation
+
+Run:
+
+    py osurp.py --validate
+
+CI additionally checks Python syntax, patch/config validation, generic launch and parameter behavior, target-declared pre-JIT plan generation, instruction-aligned detour templates, the managed startup-hook build, the native profiler build, and the profiler probe.
+
+## Native patch authoring principles
+
+- Inspect the target JIT method and its live call site before selecting a patch offset.
+- Use signatures that uniquely identify the intended code.
+- Prefer the default unique target selection; opt into first/last only with a documented reason.
+- Keep overwritten spans aligned to full machine instructions.
+- Recreate the semantic effects of overwritten instructions in the detour assembly; OSURP does not relocate them.
+- Use the fewest possible register and flag clobbers. Do not add generic save-all-register trampolines.
+- Validate ABI, stack alignment, vector-state requirements, and register liveness at the insertion point.
+- Validate a patch in a disposable target process before relying on it in normal use.
+
+## Documentation and deployment
+
+The docs site is built from docs/src/ by the Omena0/fr-docs GitHub Action in .github/workflows/pages.yml. Do not commit generated docs/site/ output; the action builds and deploys it.
