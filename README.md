@@ -1,5 +1,8 @@
 # OSURP — Runtime JIT Patcher
 
+[![CI](https://github.com/Omena0/osurp/actions/workflows/ci.yml/badge.svg)](https://github.com/Omena0/osurp/actions/workflows/ci.yml)
+[![Docs](https://github.com/Omena0/osurp/actions/workflows/pages.yml/badge.svg)](https://github.com/Omena0/osurp/actions/workflows/pages.yml)
+
 OSURP is a declarative, Linux x86-64 runtime patch engine for applications running on **.NET 10 CoreCLR**. It discovers JIT-compiled methods from CoreCLR perf maps and applies target-specific patch files to the running process.
 
 The patch engine is application-agnostic: method selectors, pre-JIT declarations, parameters, byte signatures, memory writes, and detours live in TOML patch files. Adding a patch should not require application-specific code in the engine or startup hook.
