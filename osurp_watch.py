@@ -168,6 +168,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         raise PermissionError("target process identity changed before watchpoint setup")
 
     entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    manifest.unlink(missing_ok=True)
     entries = [entry for entry in entries if entry["pid"] == pid]
     if not entries:
         return
