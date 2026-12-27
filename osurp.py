@@ -89,7 +89,9 @@ def reject_unknown_fields(table: dict[str, Any], allowed: set[str], label: str) 
 
 
 def parse_float(value: Any, label: str) -> float:
-    """Parse any finite float; parameter-specific bounds belong to the patch schema."""
+    """Parse a finite numeric value without treating booleans as integers."""
+    if isinstance(value, bool):
+        raise ValueError(f"{label}: expected a floating-point number, not a boolean")
     try:
         result = float(value)
     except (TypeError, ValueError) as exc:
