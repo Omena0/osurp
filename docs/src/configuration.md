@@ -44,7 +44,7 @@ enabled turns the whole patch on or off. Other keys must match declared patch pa
 | Option | Description |
 |---|---|
 | --config PATH | Select a config file. |
-| --launch ARG... | Launch this command instead of general.command. |
+| --launch COMMAND | Launch this shell-quoted command line instead of general.command. |
 | --cwd PATH | Set the working directory for the launch command. |
 | --patch-dir PATH | Override the patch directory. |
 | --set PATCH.PARAM=VALUE | Override a patch parameter; repeat as needed. |
@@ -53,4 +53,4 @@ enabled turns the whole patch on or off. Other keys must match declared patch pa
 | --poll-interval SECONDS | Override perf-map scan interval. |
 | --startup-gate-timeout SECONDS | Override startup-gate grace period. |
 
-The default config path is resolved from the OSURP repository. Relative patch-directory paths are resolved relative to the selected config file.
+The --launch value is tokenized with shell-like quoting, but is not executed by a shell. The default config path is resolved from the OSURP repository. Relative patch-directory paths are resolved relative to the selected config file.
