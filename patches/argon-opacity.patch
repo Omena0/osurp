@@ -1,11 +1,11 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.7.0"
+version = "1.8.0"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Separately configures combo-colour alpha for hit circles and slider heads."
+description = "Separately configures combo-colour alpha for hit circles and slider heads using their runtime object type."
 
 [parameters.circle_combo_alpha]
 type = "float"
@@ -28,25 +28,11 @@ min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
-# Both component types share ArgonMainCirclePiece and the same colour callback.
-# The constructor does not retain its bool argument as a bool field:
-#   HitCircle           -> outerFill.Alpha = 1
-#   SliderHeadHitCircle -> outerFill.Alpha = 0
-# We will branch on that existing discriminator after verifying the exact
-# Drawable.Alpha backing-field offset from its own JIT getter.
-# Keep the callback dump until this per-instance branch is validated.
-
 [[targets]]
 id = "circle-colour-callback"
 source = "perf-map"
 method_contains = ["ArgonMainCirclePiece", "<LoadComplete>b__23_1"]
 min_size = 0x100
-
-[[targets]]
-id = "drawable-alpha-getter"
-source = "perf-map"
-method_contains = ["osu.Framework.Graphics.Drawable", "get_Alpha"]
-min_size = 1
 
 [[targets]]
 id = "slider-body-transformer"
@@ -55,14 +41,39 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "inspect-circle-colour-callback"
+id = "independent-circle-head-alpha"
 target = "circle-colour-callback"
-kind = "dump"
+kind = "relative-detour"
+pattern = "C5 FA 10 5D 2C"
+overwrite = 5
+already_pattern = "E9 ?? ?? ?? ??"
+already_pattern_offset = 0x5b
+asm = """
+# Replay the original Color4.A load.
+vmovss xmm3, DWORD PTR [rbp + 0x2c]
 
-[[operations]]
-id = "inspect-drawable-alpha-getter"
-target = "drawable-alpha-getter"
-kind = "dump"
+# this.drawableObject is a DrawableSliderHead only for slider-head skin pieces.
+mov rax, QWORD PTR [rbx + ${_drawable_object_offset:u32}]
+test rax, rax
+je .Lnormal_circle
+movabs rdx, ${_slider_head_method_table:u64}
+cmp QWORD PTR [rax], rdx
+jne .Lnormal_circle
+
+vmulss xmm3, xmm3, DWORD PTR [rip + .Lslider_head_alpha]
+jmp .Lalpha_constants_end
+
+.Lnormal_circle:
+vmulss xmm3, xmm3, DWORD PTR [rip + .Lcircle_alpha]
+jmp .Lalpha_constants_end
+
+.align 4
+.Lcircle_alpha:
+.long ${circle_combo_alpha:f32bits}
+.Lslider_head_alpha:
+.long ${slider_head_combo_alpha:f32bits}
+.Lalpha_constants_end:
+"""
 
 [[operations]]
 id = "slider-body-alpha-092"
