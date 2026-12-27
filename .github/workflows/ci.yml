@@ -41,14 +41,16 @@ jobs:
           parameters = {'circle_alpha': 0.3, 'slider_head_alpha': 0.1}
           assembled = osurp.assemble_x64(operation['asm'], parameters)
           expected = bytes.fromhex(
-              '45 84 ff 75 0b b8 cd cc cc 3d 66 0f 6e c0 '
-              'eb 09 b8 9a 99 99 3e 66 0f 6e c0'
+              '45 84 ff 75 0a '
+              'f3 0f 10 05 0c 00 00 00 eb 12 '
+              'f3 0f 10 05 06 00 00 00 eb 08 '
+              'cd cc cc 3d 9a 99 99 3e'
           )
           assert assembled == expected, assembled.hex(' ')
           assert osurp.absolute_jump(0x1122334455667788) == bytes.fromhex(
               'ff 25 00 00 00 00 88 77 66 55 44 33 22 11'
           )
-          print('Constructor alpha branches assemble exactly; detour jumps do not clobber GPRs.')
+          print('Constructor alpha stub touches no GPR/stack; both jumps are register-neutral.')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
