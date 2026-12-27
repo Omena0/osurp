@@ -347,34 +347,27 @@ class GenericEngineTests(unittest.TestCase):
     def test_write_watch_operation_validates_and_loads(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(
-                directory,
-                'offset = 8\nlength = 4\nvalue_type = "u32"\n'
-                'fields = ["timestamp_ns", "tid", "ip", "value"]\n'
-                'max_events = 25\nip_offset = 0\nip_length = 16\n',
-                kind="watch",
-            )
+            fixture = chr(10).join([
+                'offset = 8', 'length = 4', 'value_type = "u32"',
+                'fields = ["timestamp_ns", "tid", "ip", "value"]',
+                'max_events = 25', 'ip_offset = 0', 'ip_length = 16',
+            ]) + chr(10)
+            self.write_patch(directory, fixture, kind="watch")
             self.assertEqual(self.load(directory)[0].patch_id, "fixture")
 
     def test_write_watch_rejects_unknown_value_type(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(
-                directory,
-                'offset = 0\nlength = 4\nvalue_type = "string"\n',
-                kind="watch",
-            )
+            fixture = chr(10).join(['offset = 0', 'length = 4', 'value_type = "string"']) + chr(10)
+            self.write_patch(directory, fixture, kind="watch")
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.load(directory)
 
     def test_write_watch_requires_both_ip_filter_bounds(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(
-                directory,
-                'offset = 0\nlength = 4\nip_offset = 0\n',
-                kind="watch",
-            )
+            fixture = chr(10).join(['offset = 0', 'length = 4', 'ip_offset = 0']) + chr(10)
+            self.write_patch(directory, fixture, kind="watch")
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.load(directory)
 
@@ -395,30 +388,26 @@ class GenericEngineTests(unittest.TestCase):
             self.assertEqual(record["pid"], 123)
             self.assertEqual(record["address"], 0x1000)
 
-
     def test_write_watch_accepts_numeric_value_filters(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(
-                directory,
-                'offset = 0\nlength = 4\nvalue_type = "u32"\n'
-                'value_min = 10\nvalue_max = 100\nvalue_equals = 42\n',
-                kind="watch",
-            )
+            fixture = chr(10).join([
+                'offset = 0', 'length = 4', 'value_type = "u32"',
+                'value_min = 10', 'value_max = 100', 'value_equals = 42',
+            ]) + chr(10)
+            self.write_patch(directory, fixture, kind="watch")
             self.assertEqual(self.load(directory)[0].patch_id, "fixture")
 
     def test_write_watch_rejects_reversed_numeric_filter_bounds(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(
-                directory,
-                'offset = 0\nlength = 4\nvalue_type = "u32"\n'
-                'value_min = 100\nvalue_max = 10\n',
-                kind="watch",
-            )
+            fixture = chr(10).join([
+                'offset = 0', 'length = 4', 'value_type = "u32"',
+                'value_min = 100', 'value_max = 10',
+            ]) + chr(10)
+            self.write_patch(directory, fixture, kind="watch")
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.load(directory)
-
 
 if __name__ == "__main__":
     unittest.main()
