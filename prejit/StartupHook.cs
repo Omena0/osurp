@@ -88,14 +88,21 @@ public static class StartupHook
             File.WriteAllText(readyPath, DateTimeOffset.UtcNow.ToString("O"));
             Log("all requested JIT methods prepared; waiting for OSURP to install patches");
 
+            int timeoutSeconds = 30;
+            string configuredTimeout = Environment.GetEnvironmentVariable(
+                "OSURP_STARTUP_GATE_TIMEOUT_SECONDS");
+            if (int.TryParse(configuredTimeout, out int parsedTimeout))
+                timeoutSeconds = Math.Clamp(parsedTimeout, 1, 600);
+
             Stopwatch timeout = Stopwatch.StartNew();
-            while (!File.Exists(releasePath) && timeout.Elapsed < TimeSpan.FromSeconds(90))
+            while (!File.Exists(releasePath) &&
+                   timeout.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
                 Thread.Sleep(10);
 
             if (File.Exists(releasePath))
                 Log("OSURP released startup gate: " + File.ReadAllText(releasePath).Trim());
             else
-                Log("startup gate timed out after 90 seconds; continuing without waiting for OSURP");
+                Log($"startup gate timed out after {timeoutSeconds} seconds; continuing without waiting for OSURP");
         }
         catch (Exception ex)
         {
@@ -158,7 +165,15 @@ public static class StartupHook
         {
             RuntimeHelpers.PrepareMethod(method.MethodHandle);
             prepared.TryAdd(method.MethodHandle, 0);
-            Log("pre-JIT compiled " + label);
+            try
+            {
+                IntPtr entryPoint = method.MethodHandle.GetFunctionPointer();
+                Log($"pre-JIT compiled {label}; entrypoint=0x{entryPoint.ToInt64():x}");
+            }
+            catch (Exception ex)
+            {
+                Log("pre-JIT compiled " + label + "; entrypoint unavailable: " + ex.Message);
+            }
         }
         catch (Exception ex)
         {
