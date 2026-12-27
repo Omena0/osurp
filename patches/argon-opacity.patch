@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.4.0"
+version = "1.4.1"
 format = 1
 enabled = true
 author = "Omena0"
@@ -32,8 +32,9 @@ description = "Opacity multiplier for Argon slider bodies."
 #   HitCircle            -> ArgonMainCirclePiece(true)
 #   SliderHeadHitCircle  -> ArgonMainCirclePiece(false)
 # In the constructor, this bool directly controls outerFill.Alpha.
-# Replace only that bool-to-float assignment; no colour callback detour,
-# stack-frame access, or register-save/restore sequence is involved.
+# Replace only the bool-to-float calculation. The stub uses RIP-relative
+# constant loads, does not touch any GPR or stack slot, and keeps the original
+# Alpha setter call. No callback detour or register-save trampoline is used.
 
 [[targets]]
 id = "circle-piece-constructor"
@@ -56,13 +57,16 @@ overwrite = 19
 asm = """
     test r15b, r15b
     jnz .Lcircle_alpha
-    mov eax, ${slider_head_alpha:f32bits}
-    movd xmm0, eax
-    jmp .Lalpha_ready
+    movss xmm0, DWORD PTR [rip + .Lslider_head_alpha]
+    jmp .Lalpha_values_end
 .Lcircle_alpha:
-    mov eax, ${circle_alpha:f32bits}
-    movd xmm0, eax
-.Lalpha_ready:
+    movss xmm0, DWORD PTR [rip + .Lcircle_alpha_value]
+    jmp .Lalpha_values_end
+.Lslider_head_alpha:
+    .long ${slider_head_alpha:f32bits}
+.Lcircle_alpha_value:
+    .long ${circle_alpha:f32bits}
+.Lalpha_values_end:
 """
 
 [[operations]]
