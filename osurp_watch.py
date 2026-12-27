@@ -298,14 +298,26 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                 if metadata is None:
                     continue
                 tid, watch_address, watch_size, ring = metadata
-                if flags & (select.POLLHUP | select.POLLERR):
+                if flags & select.POLLHUP:
+                    # A per-thread perf event commonly hangs up when its TID
+                    # exits. The periodic TID scan will remove it from
+                    # active_tids; this is expected, not a watcher failure.
+                    try:
+                        poller.unregister(fd)
+                    except Exception:
+                        pass
+                    events.pop(fd, None)
+                    ring.close()
+                    os.close(fd)
+                    continue
+                if flags & select.POLLERR:
                     status(
                         "watcher_event_error",
                         tid=tid,
                         watch_address=f"0x{watch_address:x}",
                         watch_size=watch_size,
                         poll_flags=flags,
-                        error="perf event descriptor reported POLLHUP/POLLERR",
+                        error="perf event descriptor reported POLLERR",
                     )
                     try:
                         poller.unregister(fd)
