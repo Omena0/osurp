@@ -75,14 +75,14 @@ py osurp.py --validate
 - The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
   the `ArgonMainCirclePiece.<LoadComplete>b__23_1` colour callback, and
   ArgonSliderBall's generated `LoadComplete` callback.
-- The slider start circle is still an `ArgonMainCirclePiece`; the moving ball
-  is a different skin drawable, `ArgonSliderBall`, selected by
-  `OsuSkinComponents.SliderBall`. Its accent-coloured fill is separate from
-  its white border and direction icon.
-- `circle_alpha` scales the colour alpha used by the main hit-circle
-  drawable (including slider start circles). `slider_ball_alpha` is
-  reserved for the moving ball's combo-coloured fill. Its native callback is
-  dumped for inspection before the patch is enabled.
+- The slider start circle is an `ArgonMainCirclePiece`, so it deliberately
+  shares `circle_alpha` with ordinary hit circles. The moving ball is a
+  separate skin drawable, `ArgonSliderBall`, selected by
+  `OsuSkinComponents.SliderBall`.
+- `circle_alpha` scales the alpha channel of combo-coloured hit-circle layers,
+  including slider start circles. `slider_ball_alpha` independently scales
+  the moving slider ball's incoming colour alpha. `slider_body_alpha`
+  controls slider-body opacity.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -111,7 +111,6 @@ contains:
 | `rip-float` | Patch a RIP-relative float constant |
 | `rip-int` | Patch a RIP-relative integer constant |
 | `detour` | Redirect execution to an assembled trampoline |
-| `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
 | `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
