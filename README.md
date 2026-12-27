@@ -1,8 +1,5 @@
 # OSURP — Runtime JIT Patcher
 
-[![CI](https://github.com/Omena0/osurp/actions/workflows/ci.yml/badge.svg)](https://github.com/Omena0/osurp/actions/workflows/ci.yml)
-[![Docs](https://github.com/Omena0/osurp/actions/workflows/pages.yml/badge.svg)](https://github.com/Omena0/osurp/actions/workflows/pages.yml)
-
 OSURP is a declarative, Linux x86-64 runtime patch engine for applications running on **.NET 10 CoreCLR**. It discovers JIT-compiled methods from CoreCLR perf maps and applies target-specific patch files to the running process.
 
 The patch engine is application-agnostic: method selectors, pre-JIT declarations, parameters, byte signatures, memory writes, and detours live in TOML patch files. Adding a patch should not require application-specific code in the engine or startup hook.
@@ -67,8 +64,8 @@ patch_dir = "patches"
 Validate enabled patches, then launch:
 
 ```bash
-py osurp.py --validate
-py osurp.py
+py -m osurp --validate
+py -m osurp
 ```
 
 OSURP authenticates sudo before launch, enables CoreCLR profiling and perf maps, prepares methods declared by patch files, and applies operations when their JIT targets are discovered.
@@ -76,13 +73,13 @@ OSURP authenticates sudo before launch, enables CoreCLR profiling and perf maps,
 To launch a different command for one run:
 
 ```bash
-py osurp.py --cwd ~/apps/my-application --launch 'dotnet MyApplication.dll --mode production'
+py -m osurp --cwd ~/apps/my-application --launch 'dotnet MyApplication.dll --mode production'
 ```
 
 To override a patch parameter:
 
 ```bash
-py osurp.py --set argon-opacity.slider_ball_alpha=0.05
+py -m osurp --set argon-opacity.slider_ball_alpha=0.05
 ```
 
 See the [quick start](docs/src/quickstart.md) and [configuration reference](docs/src/configuration.md) for all options.
@@ -140,7 +137,7 @@ runtime-patcher 1234 ./fix.patch ./patch-collection/
 runtime-patcher 1234 --validate ./fix.patch
 ```
 
-The `osurp` command (or `python osurp.py`) is the OSURP-specific entry point.
+The `osurp` command (or `python -m osurp`) is the OSURP-specific entry point.
 It retains OSURP's config-driven launch/attach workflow and default `patches/` directory.
 
 Library imports are available from `runtime_patcher`, with lower-level
