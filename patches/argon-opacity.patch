@@ -1,25 +1,11 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.2.2"
+version = "1.3.0"
 format = 1
 enabled = true
 author = "Omena0"
-description = "Independently tune Argon hit circles, slider heads, and slider bodies."
-
-[parameters.circle_alpha]
-type = "float"
-default = 0.50
-min = 0.0
-max = 1.0
-description = "Opacity of normal Argon hit-circle fill layers."
-
-[parameters.slider_head_alpha]
-type = "float"
-default = 0.50
-min = 0.0
-max = 1.0
-description = "Opacity of Argon slider-head fill layers."
+description = "Inspect the Argon circle constructor and tune slider-body opacity. Circle opacity operations are being moved away from the unsafe callback detour."
 
 [parameters.slider_body_alpha]
 type = "float"
@@ -28,23 +14,17 @@ min = 0.0
 max = 1.0
 description = "Opacity multiplier for Argon slider bodies."
 
-# The Alpha getter is discovered separately and supplied to the circle callback
-# trampoline. outerFill.Alpha is 1 for normal hit circles and 0 for slider heads
-# when LoadComplete initially applies the accent colour.
+# The ruleset explicitly distinguishes normal circles from slider heads:
+# HitCircle -> ArgonMainCirclePiece(true)
+# SliderHeadHitCircle -> ArgonMainCirclePiece(false)
+# Inspect the constructor's JIT body so the Alpha assignment can be patched
+# at its source, without detouring the colour callback or saving registers.
 
 [[targets]]
-id = "drawable-alpha-getter"
+id = "circle-piece-constructor"
 source = "perf-map"
-method_contains = ["osu.Framework.Graphics.Drawable", "get_Alpha"]
-min_size = 1
-discovery_only = true
-
-[[targets]]
-id = "circle-colour-callback"
-source = "perf-map"
-method_contains = ["ArgonMainCirclePiece", "b__23_1"]
-min_size = 0x20
-requires = ["drawable-alpha-getter"]
+method_contains = ["ArgonMainCirclePiece", "::.ctor(bool)"]
+min_size = 0x100
 
 [[targets]]
 id = "slider-body-transformer"
@@ -53,119 +33,9 @@ method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
 
 [[operations]]
-id = "circle-and-slider-head-alpha"
-target = "circle-colour-callback"
-kind = "detour"
-pattern = "C5 FA 10 5D 2C 62 F1 7E 08 11 5D 9C"
-already_pattern = "48 B8 ?? ?? ?? ?? ?? ?? ?? ?? FF E0"
-overwrite = 12
-asm = """
-    # Preserve all volatile GPRs and all AVX vector registers across the
-    # managed getter call. The original code is interrupted mid-method.
-    pushfq
-    push rax
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push r8
-    push r9
-    push r10
-    push r11
-
-    # Keep the pre-alignment stack pointer, then reserve aligned spill space.
-    mov r11, rsp
-    and rsp, -16
-    sub rsp, 544
-    mov QWORD PTR [rsp+512], r11
-
-    vmovdqu YMMWORD PTR [rsp+0], ymm0
-    vmovdqu YMMWORD PTR [rsp+32], ymm1
-    vmovdqu YMMWORD PTR [rsp+64], ymm2
-    vmovdqu YMMWORD PTR [rsp+96], ymm3
-    vmovdqu YMMWORD PTR [rsp+128], ymm4
-    vmovdqu YMMWORD PTR [rsp+160], ymm5
-    vmovdqu YMMWORD PTR [rsp+192], ymm6
-    vmovdqu YMMWORD PTR [rsp+224], ymm7
-    vmovdqu YMMWORD PTR [rsp+256], ymm8
-    vmovdqu YMMWORD PTR [rsp+288], ymm9
-    vmovdqu YMMWORD PTR [rsp+320], ymm10
-    vmovdqu YMMWORD PTR [rsp+352], ymm11
-    vmovdqu YMMWORD PTR [rsp+384], ymm12
-    vmovdqu YMMWORD PTR [rsp+416], ymm13
-    vmovdqu YMMWORD PTR [rsp+448], ymm14
-    vmovdqu YMMWORD PTR [rsp+480], ymm15
-
-    # this = ArgonMainCirclePiece; outerFill field is at +0x310.
-    mov rdi, QWORD PTR [rbx+0x310]
-    mov rax, ${_target_drawable_alpha_getter:u64}
-    call rax
-
-    vxorps xmm1, xmm1, xmm1
-    vucomiss xmm0, xmm1
-    sete BYTE PTR [rsp+520]
-
-    vmovdqu ymm0, YMMWORD PTR [rsp+0]
-    vmovdqu ymm1, YMMWORD PTR [rsp+32]
-    vmovdqu ymm2, YMMWORD PTR [rsp+64]
-    vmovdqu ymm3, YMMWORD PTR [rsp+96]
-    vmovdqu ymm4, YMMWORD PTR [rsp+128]
-    vmovdqu ymm5, YMMWORD PTR [rsp+160]
-    vmovdqu ymm6, YMMWORD PTR [rsp+192]
-    vmovdqu ymm7, YMMWORD PTR [rsp+224]
-    vmovdqu ymm8, YMMWORD PTR [rsp+256]
-    vmovdqu ymm9, YMMWORD PTR [rsp+288]
-    vmovdqu ymm10, YMMWORD PTR [rsp+320]
-    vmovdqu ymm11, YMMWORD PTR [rsp+352]
-    vmovdqu ymm12, YMMWORD PTR [rsp+384]
-    vmovdqu ymm13, YMMWORD PTR [rsp+416]
-    vmovdqu ymm14, YMMWORD PTR [rsp+448]
-    vmovdqu ymm15, YMMWORD PTR [rsp+480]
-
-    cmp BYTE PTR [rsp+520], 0
-    jne .Lslider_restore
-
-.Lcircle_restore:
-    mov r11, QWORD PTR [rsp+512]
-    mov rsp, r11
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    popfq
-    push rax
-    mov eax, ${circle_alpha:f32bits}
-    vmovd xmm3, eax
-    pop rax
-    jmp .Lselected_alpha
-
-.Lslider_restore:
-    mov r11, QWORD PTR [rsp+512]
-    mov rsp, r11
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rax
-    popfq
-    push rax
-    mov eax, ${slider_head_alpha:f32bits}
-    vmovd xmm3, eax
-    pop rax
-
-.Lselected_alpha:
-    # Reproduce the original store to the local at [rbp-0x64] (disp8 0x9c).
-    vmovss DWORD PTR [rbp-0x64], xmm3
-"""
+id = "inspect-circle-piece-constructor"
+target = "circle-piece-constructor"
+kind = "dump"
 
 [[operations]]
 id = "slider-body-alpha-092"
