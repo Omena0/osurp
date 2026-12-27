@@ -60,7 +60,7 @@ class GenericEngineTests(unittest.TestCase):
 
     def test_osurp_cli_keeps_its_specific_program_name(self):
         result = subprocess.run(
-            [sys.executable, "osurp.py", "--version"],
+            [sys.executable, "-m", "osurp", "--version"],
             check=True, capture_output=True, text=True,
         )
         self.assertIn("OSURP", result.stdout)
