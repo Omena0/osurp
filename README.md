@@ -3,7 +3,9 @@
 A Linux x86_64 runtime patch loader for osu!lazer. OSURP launches the official
 AppImage, loads declarative `.patch` files, pre-JITs selected methods through a
 .NET startup hook, and patches the resulting native code in the running process.
-It never modifies the AppImage or managed assemblies on disk.
+A small native CoreCLR profiler enables startup hooks in memory when the
+published runtime config has explicitly disabled them. OSURP never modifies the
+AppImage, runtimeconfig, or managed assemblies on disk.
 
 ## Quick start
 
@@ -11,7 +13,9 @@ Requirements:
 
 - Linux x86_64
 - Python 3.11+
-- .NET 10 SDK (used once to build the startup hook)
+- .NET 10 SDK (used once to build the managed startup hook and probe)
+- Clang or GCC with C++17 support (used to build the native CoreCLR profiler)
+- Internet access for the first native-profiler build (to fetch pinned Microsoft profiling headers)
 - GNU binutils (`as` and `objcopy`) for patch files containing assembly
 - `sudo` and permission to ptrace the osu! process
 
@@ -53,16 +57,22 @@ py osurp.py --validate
 
 ## Process behaviour
 
-- If no osu! instance is running, OSURP starts the configured AppImage with
-  perf-map, deterministic-JIT, and startup-hook environment variables.
+- If no osu! instance is running, OSURP builds its managed startup hook and
+  native CoreCLR profiler, then starts the configured AppImage with perf-map,
+  deterministic-JIT, profiler, and startup-hook environment variables.
 - If an already-running instance was launched with OSURP's environment and
   startup hook, OSURP attaches to it rather than starting another copy.
 - If osu! is already running without those settings, OSURP exits and asks you
   to close it. Perf-map/JIT patching cannot be retrofitted into an uninstrumented
   process.
-- The startup hook uses `RuntimeHelpers.PrepareMethod` to compile the Argon
-  circle callback, Argon skin transformer, and Drawable alpha getter before
-  gameplay creates hit objects. The external patcher can therefore patch them
+- osu!lazer's published runtime configuration disables
+  `System.StartupHookProvider.IsSupported`. OSURP's native profiler uses the
+  CoreCLR profiling API to replace that getter's IL with `return true` in
+  memory, before it is JIT-compiled. This makes the normal
+  `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
+- The managed startup hook uses `RuntimeHelpers.PrepareMethod` to compile
+  the Argon circle callback, Argon skin transformer, and Drawable alpha getter
+  before gameplay creates hit objects. The external patcher can therefore patch them
   before their first normal invocation. This avoids the first-object race that
   occurs with post-JIT polling alone.
 - Circle callback, slider-body transformer, and the alpha-getter dependency are
@@ -70,8 +80,11 @@ py osurp.py --validate
   distinguishes them by reading `outerFill.Alpha` (0 for slider heads, 1 for
   ordinary hit circles).
 
-Startup-hook diagnostics are written to
-`/tmp/osurp-prejit-PID.log`.
+The native profiler's diagnostics are written to
+`/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
+`/tmp/osurp-prejit-PID.log`. The first build fetches pinned CoreCLR profiling
+headers from Microsoft's `dotnet/samples` repository and verifies their Git
+blob hashes before compiling.
 
 ## Patch files
 
