@@ -67,7 +67,7 @@ class GenericEngineTests(unittest.TestCase):
     def test_documented_expect_bytes_field_is_accepted(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            self.write_patch(directory, 'expect_bytes = "00"\\n')
+            self.write_patch(directory, 'expect_bytes = "00"' + chr(10))
             self.assertEqual(self.load(directory)[0].patch_id, "fixture")
 
     def test_executable_mapping_required_for_method_discovery(self):
