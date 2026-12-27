@@ -125,7 +125,7 @@ The reusable implementation lives in the `runtime_patcher` package. Install it
 from a checkout with:
 
 ```bash
-python -m pip install .
+python -m pip install -e .
 ```
 
 Use the generic CLI with a `runtime-patcher.toml` in the current directory:

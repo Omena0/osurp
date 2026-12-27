@@ -17,7 +17,7 @@ import select
 import struct
 import time
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 PERF_TYPE_BREAKPOINT = 5
 HW_BREAKPOINT_R = 1
@@ -99,7 +99,7 @@ def _chunks(start: int, length: int) -> list[tuple[int, int]]:
     return chunks
 
 
-def _open_event(tid: int, address: int, length: int, access: str) -> tuple[int, mmap.mmap]:
+def _open_event(tid: int, address: int, length: int, access: Literal["read", "write", "execute"]) -> tuple[int, mmap.mmap]:
     attr = PerfEventAttr()
     attr.type = PERF_TYPE_BREAKPOINT
     attr.size = ctypes.sizeof(PerfEventAttr)
