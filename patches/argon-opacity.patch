@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.9.2"
+version = "1.9.3"
 format = 1
 enabled = true
 author = "Omena0"
@@ -56,7 +56,6 @@ already_pattern = "E9 ?? ?? ?? ??"
 already_pattern_offset = 0x5b
 asm = """
 # Replay Color4.A, multiply it, then jump over the embedded scalar.
-# The explicit branch is essential: execution must never fall through into data.
 vmovss xmm3, DWORD PTR [rbp + 0x2c]
 vmulss xmm3, xmm3, DWORD PTR [rip + .Lcircle_alpha]
 jmp .Lcircle_alpha_done
@@ -67,9 +66,23 @@ jmp .Lcircle_alpha_done
 """
 
 [[operations]]
-id = "inspect-slider-ball-colour-callback"
+id = "slider-ball-alpha"
 target = "slider-ball-colour-callback"
-kind = "dump"
+kind = "relative-detour"
+pattern = "C5 FA 10 5D 2C"
+overwrite = 5
+already_pattern = "E9 ?? ?? ?? ??"
+already_pattern_offset = 0x27
+asm = """
+# Replay the incoming alpha load and scale only the ball colour's alpha.
+vmovss xmm3, DWORD PTR [rbp + 0x2c]
+vmulss xmm3, xmm3, DWORD PTR [rip + .Lslider_ball_alpha]
+jmp .Lslider_ball_alpha_done
+.align 4
+.Lslider_ball_alpha:
+.long ${slider_ball_alpha:f32bits}
+.Lslider_ball_alpha_done:
+"""
 
 [[operations]]
 id = "slider-body-alpha-092"
