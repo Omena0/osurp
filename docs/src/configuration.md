@@ -43,6 +43,7 @@ enabled turns the whole patch on or off. Other keys must match declared patch pa
 
 | Option | Description |
 |---|---|
+| --version | Print the OSURP version. |
 | --config PATH | Select a config file. |
 | --launch COMMAND | Launch this shell-quoted command line instead of general.command. |
 | --cwd PATH | Set the working directory for the launch command. |
