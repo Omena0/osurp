@@ -111,7 +111,7 @@ Fields:
 | value_type | Snapshot decoding: bytes, u8/u16/u32/u64, i8/i16/i32/i64, f32, or f64. |
 | value_equals | Optional exact decoded-value filter. For bytes, supply a hex prefix (1–8 bytes). |
 | value_min, value_max | Optional inclusive numeric filters; only valid for numeric value types. |
-| output | JSON Lines output path; relative paths resolve from the patch file. Defaults to `osurp-debug.jsonl` beside `osurp.py`. |
+| output | JSON Lines output path; relative paths resolve from the patch file. Use an absolute or patch-relative path (no `~` expansion). Defaults to `osurp-debug.jsonl` beside `osurp.py`. |
 | fields | Event fields to include: timestamp_ns, perf_time_ns, pid, tid, ip, address, watch_address, watch_size, value_hex, value, value_type, access, watch_id. |
 | max_events | Per-operation event limit; 0 means unlimited. |
 | ip_offset, ip_length | Optional method-relative instruction-pointer filter; specify both. |
