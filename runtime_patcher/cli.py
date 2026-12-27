@@ -31,7 +31,7 @@ def main(*, app_name: str = "runtime-patcher", default_config: Path | None = Non
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         fail("runtime patching currently supports Linux x86_64 only")
 
-    parser = argparse.ArgumentParser(description="Discover JIT methods and apply declarative runtime patches")
+    parser = argparse.ArgumentParser(prog=app_name, description="Discover JIT methods and apply declarative runtime patches")
     parser.add_argument("--version", action="version", version=f"{app_name} {VERSION}")
     parser.add_argument("--config", type=Path, default=default_config or (Path.cwd() / "runtime-patcher.toml"), help=f"{app_name} TOML config file")
     parser.add_argument("--launch", metavar="COMMAND", help="shell-quoted command line to launch instead of general.command")
