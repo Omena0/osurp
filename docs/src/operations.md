@@ -78,3 +78,42 @@ The injected assembly is responsible for register, flag, stack, and ABI correctn
 Before committing a target's writes, OSURP checks signatures and expected data, builds operation writes and trampoline pages, rejects overlapping writes, stops all target threads, makes affected pages writable and non-executable, applies and verifies writes, restores original page protections, and resumes the process.
 
 If an operation fails before code is published, OSURP rolls back written bytes and releases unused trampoline pages. If rollback cannot be completed, it retains potentially referenced trampolines rather than freeing memory that live code might still jump into.
+
+
+## Write watchpoints
+
+A `watch` operation monitors writes to a method-relative memory range without modifying it:
+
+```toml
+[[operations]]
+id = "watch-state"
+target = "target-method"
+kind = "watch"
+offset = 0x120
+length = 4
+value_type = "u32"
+output = "state-writes.jsonl"
+fields = ["timestamp_ns", "tid", "ip", "address", "value", "watch_id"]
+max_events = 1000
+
+# Optional: only log writes performed by instructions inside this method range.
+ip_offset = 0x80
+ip_length = 0x40
+```
+
+Fields:
+
+| Field | Description |
+|---|---|
+| offset, length | Method-relative byte range to watch. |
+| value_type | Snapshot decoding: bytes, u8/u16/u32/u64, i8/i16/i32/i64, f32, or f64. |
+| output | JSON Lines output path; relative paths resolve from the patch file. Defaults to `osurp-debug.jsonl` beside `osurp.py`. |
+| fields | Event fields to include: timestamp_ns, perf_time_ns, pid, tid, ip, address, watch_address, watch_size, value_hex, value, access, watch_id. |
+| max_events | Per-operation event limit; 0 means unlimited. |
+| ip_offset, ip_length | Optional method-relative instruction-pointer filter; specify both. |
+
+Watchpoints observe writes only. Events are recorded after the write instruction, so `value` and `value_hex` are snapshots of memory immediately after the trap, not guaranteed historical store operands. The instruction pointer identifies the writing instruction.
+
+The Linux x86-64 backend uses hardware debug-register watchpoints. It has four slots per thread; adjacent/overlapping ranges are coalesced, but configurations requiring more than four slots fail explicitly. The kernel's perf subsystem must permit hardware breakpoint events.
+
+`--debug` enables automatic watchpoints for every memory range OSURP actually modifies and writes JSONL events to the fixed `osurp-debug.jsonl` file beside `osurp.py`. It can be combined with explicit `watch` operations.
