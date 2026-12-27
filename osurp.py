@@ -255,6 +255,11 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(f"target {target['id']!r}: method_contains must be a non-empty string array")
                 if selectors[0] == "method_regex":
                     re.compile(target["method_regex"])
+                selection = target.get("selection", "unique")
+                if selection not in {"unique", "first", "last"}:
+                    raise ValueError(
+                        f"target {target['id']!r}: selection must be 'unique', 'first', or 'last'"
+                    )
                 dependencies = target.get("requires", [])
                 if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
                     raise ValueError(f"target {target['id']!r}: requires must be a string array")
@@ -646,10 +651,26 @@ def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[st
             if key in found:
                 continue
             matches = [entry for entry in entries if target_matches(target, entry[2])]
-            matches = [entry for entry in matches if entry[1] >= int(target.get("min_size", 1)) and address_is_mapped(pid, entry[0], entry[1])]
+            matches = [
+                entry for entry in matches
+                if entry[1] >= int(target.get("min_size", 1))
+                and address_is_mapped(pid, entry[0], entry[1])
+            ]
+            matches = list({(address, size, name): (address, size, name) for address, size, name in matches}.values())
             if matches:
-                # Choose the latest/highest-address version if tiered compilation ever creates duplicates.
-                address, size, name = matches[-1]
+                selection = target.get("selection", "unique")
+                if selection == "unique" and len(matches) != 1:
+                    candidates = ", ".join(
+                        f"0x{address:x}+0x{size:x} {name[:100]}"
+                        for address, size, name in matches[:5]
+                    )
+                    raise RuntimeError(
+                        f"target {key!r} is ambiguous ({len(matches)} matches); "
+                        "set selection='first' or 'last' in the target definition. "
+                        f"Candidates: {candidates}"
+                    )
+                selected = matches[0] if selection == "first" else matches[-1]
+                address, size, name = selected
                 found[key] = (pid, address, size, path, name)
     return found
 
@@ -682,7 +703,10 @@ def diagnose_unresolved_targets(
             continue
         minimum = int(target.get("min_size", 1))
         matching = [entry for entry in entries if target_matches(target, entry[3])]
-        print(f"[diagnostic] {key}: {len(matching)} name match(es), minimum size 0x{minimum:x}")
+        print(
+            f"[diagnostic] {key}: {len(matching)} name match(es), "
+            f"minimum size 0x{minimum:x}, selection={target.get('selection', 'unique')}"
+        )
         if matching:
             for pid, address, size, name in matching[:4]:
                 mapped = address_is_mapped(pid, address, size)
@@ -1430,7 +1454,6 @@ def run_privileged_patch(
     pid: int, address: int, size: int, patch: LoadedPatch, target_id: str,
     extra_parameters: dict[str, Any] | None = None,
 ) -> int:
-    import json
     # TOML inline table is used as a safe, stdlib-only transport to the root helper.
     all_parameters = dict(patch.parameters)
     all_parameters.update(extra_parameters or {})
