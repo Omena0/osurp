@@ -3,6 +3,7 @@ game = "~/osu/osu.AppImage"
 patch_dir = "patches"
 timeout = 1800
 poll_interval = 0.02
+startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
