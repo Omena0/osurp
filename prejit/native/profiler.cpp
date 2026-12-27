@@ -72,7 +72,7 @@ class OsurpProfiler final : public ICorProfilerCallback10
 public:
     OsurpProfiler() = default;
 
-    ~OsurpProfiler() override
+    virtual ~OsurpProfiler()
     {
         if (info_ != nullptr)
         {
