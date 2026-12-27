@@ -498,8 +498,15 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         raise ValueError(f"operation {operation['id']!r}: fields contains an unsupported field")
                     if len(set(fields)) != len(fields):
                         raise ValueError(f"operation {operation['id']!r}: fields must not contain duplicates")
-                    if "output" in operation and (not isinstance(operation["output"], str) or not operation["output"]):
-                        raise ValueError(f"operation {operation['id']!r}: output must be a non-empty path")
+                    if "output" in operation and (
+                        not isinstance(operation["output"], str)
+                        or not operation["output"]
+                        or operation["output"].startswith("~")
+                    ):
+                        raise ValueError(
+                            f"operation {operation['id']!r}: output must be an absolute or patch-relative path "
+                            "without shell-style ~ expansion"
+                        )
                     require_int(operation.get("max_events", 0), f"operation {operation['id']!r} max_events", minimum=0)
                     if ("ip_offset" in operation) != ("ip_length" in operation):
                         raise ValueError(f"operation {operation['id']!r}: ip_offset and ip_length must be specified together")
@@ -2048,7 +2055,7 @@ def helper_main(args: list[str]) -> int:
         if operation.get("kind") == "watch":
             operation["_watch_id"] = f"{patch_id}/{operation['id']}"
         if operation.get("kind") == "watch" and operation.get("output"):
-            output = Path(operation["output"]).expanduser()
+            output = Path(operation["output"])
             if not output.is_absolute():
                 output = patch_path.parent / output
             operation["_output"] = str(output.resolve())
