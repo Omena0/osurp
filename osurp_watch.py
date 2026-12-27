@@ -44,7 +44,7 @@ META_DATA_OFFSET = 1040
 META_DATA_SIZE = 1048
 EVENT_FIELDS = {
     "timestamp_ns", "perf_time_ns", "pid", "tid", "ip", "address",
-    "watch_address", "watch_size", "value_hex", "value", "value_type", "access", "watch_id",
+    "watch_address", "watch_size", "value_hex", "value", "value_after_hex", "value_after", "value_snapshot_hex", "value_snapshot", "value_type", "access", "watch_id",
 }
 
 
