@@ -194,6 +194,29 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
     def overlap_bytes(address: int, length: int) -> int:
         return sum(max(0, min(end, address + length) - max(start, address)) for start, end in merged)
 
+    def covered_bytes(access: str) -> int:
+        intervals = []
+        for selected_access, address, length in plan:
+            if selected_access != access:
+                continue
+            intervals.extend(
+                (max(start, address), min(end, address + length))
+                for start, end in merged
+                if max(start, address) < min(end, address + length)
+            )
+        intervals.sort()
+        total = 0
+        left = right = None
+        for start, end in intervals:
+            if left is None:
+                left, right = start, end
+            elif start <= right:
+                right = max(right, end)
+            else:
+                total += right - left
+                left, right = start, end
+        return total + (right - left if left is not None else 0)
+
     # Data breakpoints can cover aligned 8-byte windows. Execute breakpoints
     # are necessarily one byte, so they cannot cover an entire code range.
     data_windows = sorted({
@@ -205,51 +228,37 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         raise RuntimeError("no valid memory ranges were supplied to the watcher")
 
     anchor = max(data_windows, key=lambda item: (overlap_bytes(*item), -item[0]))
-    anchor_start = max(start for start, end in merged if start < anchor[0] + anchor[1] and end > anchor[0])
+    anchor_start = min(start for start, end in merged if start < anchor[0] + anchor[1] and end > anchor[0])
     plan: list[tuple[str, int, int]] = [
         ("read", anchor[0], anchor[1]),
         ("write", anchor[0], anchor[1]),
         ("execute", anchor_start, 1),
     ]
 
-    # Spend the fourth slot on whichever additional event covers the most
-    # previously-uncovered requested bytes. Never merge read and write events:
-    # Linux cannot tell which kind triggered a combined R/W breakpoint.
-    covered: dict[str, set[int]] = {"read": set(), "write": set(), "execute": set()}
-    for access, address, length in plan:
-        covered[access].update(
-            byte for start, end in merged
-            for byte in range(max(start, address), min(end, address + length))
-        )
+    # Spend the fourth slot on the largest additional coverage. Never combine
+    # read and write: Linux cannot distinguish which side triggered an R/W bp.
     candidates: list[tuple[int, str, int, int]] = []
     for access in ("read", "write"):
         for address, length in data_windows:
-            gain = sum(
-                1 for start, end in merged
-                for byte in range(max(start, address), min(end, address + length))
-                if byte not in covered[access]
-            )
+            if any(a == access and x == address for a, x, _n in plan):
+                continue
+            gain = overlap_bytes(address, length)
             if gain:
                 candidates.append((gain, access, address, length))
     for start, end in merged:
-        for address in range(start, end):
-            if address not in covered["execute"]:
-                candidates.append((1, "execute", address, 1))
+        address = start if start != anchor_start else (start + 1 if start + 1 < end else None)
+        if address is not None:
+            candidates.append((1, "execute", address, 1))
+            break
     if candidates:
         _gain, access, address, length = max(
             candidates, key=lambda item: (item[0], item[1] != "execute", -item[2])
         )
         plan.append((access, address, length))
 
-    covered = {"read": set(), "write": set(), "execute": set()}
-    for access, address, length in plan:
-        covered[access].update(
-            byte for start, end in merged
-            for byte in range(max(start, address), min(end, address + length))
-        )
     total_bytes = sum(end - start for start, end in merged)
     coverage_summary = {
-        access: {"covered_bytes": len(covered[access]), "total_bytes": total_bytes}
+        access: {"covered_bytes": covered_bytes(access), "total_bytes": total_bytes}
         for access in ("read", "write", "execute")
     }
 
@@ -408,7 +417,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             "u64": 8, "i64": 8, "f64": 8,
                         }
                         read_size = min(8, end - address) if entry["value_type"] == "bytes" else value_sizes[entry["value_type"]]
-                        if address + read_size > end:
+                        if address + read_size > end and access != "execute":
                             continue
                         if access == "execute":
                             raw = b""
@@ -425,23 +434,25 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             value = _decode(raw, entry["value_type"])
                         if isinstance(value, float) and not math.isfinite(value):
                             value = str(value)
-                        expected = entry.get("value_equals")
-                        if expected is not None:
-                            if entry["value_type"] == "bytes":
-                                expected = bytes.fromhex(expected).hex()
-                            if entry["value_type"] == "bytes":
-                                if not value.startswith(expected):
+                        # Value predicates apply to data reads/writes, not instruction fetches.
+                        if access != "execute":
+                            expected = entry.get("value_equals")
+                            if expected is not None:
+                                if entry["value_type"] == "bytes":
+                                    expected = bytes.fromhex(expected).hex()
+                                if entry["value_type"] == "bytes":
+                                    if not value.startswith(expected):
+                                        continue
+                                elif value != expected:
                                     continue
-                            elif value != expected:
+                            if entry.get("value_min") is not None and (
+                                not isinstance(value, (int, float)) or value < entry["value_min"]
+                            ):
                                 continue
-                        if entry.get("value_min") is not None and (
-                            not isinstance(value, (int, float)) or value < entry["value_min"]
-                        ):
-                            continue
-                        if entry.get("value_max") is not None and (
-                            not isinstance(value, (int, float)) or value > entry["value_max"]
-                        ):
-                            continue
+                            if entry.get("value_max") is not None and (
+                                not isinstance(value, (int, float)) or value > entry["value_max"]
+                            ):
+                                continue
                         payload = {
                             "timestamp_ns": time.time_ns(),
                             "perf_time_ns": sample["perf_time_ns"],
