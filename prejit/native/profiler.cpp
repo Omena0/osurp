@@ -1,6 +1,6 @@
 // OSURP native CoreCLR profiler.
 // It changes System.StartupHookProvider.IsSupported in memory before the
-// getter can be JIT-compiled. No osu! files or runtimeconfig files are changed.
+// getter can be JIT-compiled. No application files or runtimeconfig files are changed.
 
 #define COM_NO_WINDOWS_H
 #define NOMINMAX
