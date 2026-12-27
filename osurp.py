@@ -53,6 +53,7 @@ PROT_WRITE = 2
 PROT_EXEC = 4
 MAP_PRIVATE = 0x02
 MAP_ANONYMOUS = 0x20
+MAP_FIXED_NOREPLACE = 0x100000
 WORD_SIZE = ctypes.sizeof(ctypes.c_long)
 WORD_MASK = (1 << (WORD_SIZE * 8)) - 1
 
@@ -786,6 +787,16 @@ def absolute_jump(address: int) -> bytes:
     return b"\xff\x25\x00\x00\x00\x00" + struct.pack("<Q", address)
 
 
+def relative_jump(source: int, destination: int) -> bytes:
+    """Encode a 5-byte near jump without borrowing a general-purpose register."""
+    displacement = destination - (source + 5)
+    if not -(1 << 31) <= displacement < (1 << 31):
+        raise ValueError(
+            f"relative jump from 0x{source:x} to 0x{destination:x} exceeds rel32 range"
+        )
+    return b"\xe9" + struct.pack("<i", displacement)
+
+
 def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
     if shutil.which("as") is None or shutil.which("objcopy") is None:
         raise RuntimeError("GNU binutils (as and objcopy) are required for .patch asm blocks")
@@ -819,6 +830,96 @@ def allocate_trampoline(libc, tid: int, syscall_address: int, pid: int, code: by
         raise
 
 
+def allocate_relative_trampoline(
+    libc, tid: int, syscall_address: int, pid: int, code_prefix: bytes,
+    patch_site: int, resume_address: int,
+) -> tuple[int, int]:
+    """Allocate a relay within rel32 range and append its branch back to the JIT body.
+
+    The target's threads are stopped by the caller, so /proc/PID/maps is a
+    stable view while selecting a free page. MAP_FIXED_NOREPLACE makes the
+    selected gap an exact reservation rather than a best-effort mmap hint.
+    """
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    source_after_jump = patch_site + 5
+    rel32_min = source_after_jump - (1 << 31)
+    rel32_max = source_after_jump + (1 << 31) - 1
+    max_user_address = (1 << 47) - page_size
+
+    candidates: list[int] = []
+    cursor = page_size
+    near_page = patch_site & ~(page_size - 1)
+    mappings = sorted(process_mappings(pid), key=lambda mapping: mapping[0])
+
+    for start, end, _perms, _name in mappings:
+        gap_low = max(cursor, rel32_min)
+        gap_high = min(start - page_size, rel32_max)
+        gap_low = (gap_low + page_size - 1) & ~(page_size - 1)
+        gap_high &= ~(page_size - 1)
+        if gap_low <= gap_high:
+            candidate = min(max(near_page, gap_low), gap_high)
+            candidates.append(candidate)
+        cursor = max(cursor, end)
+
+    # Include the final user-space gap in case the closest available range is
+    # above the last mapping (normally the adjacent gap is selected first).
+    gap_low = max(cursor, rel32_min)
+    gap_high = min(max_user_address, rel32_max)
+    gap_low = (gap_low + page_size - 1) & ~(page_size - 1)
+    gap_high &= ~(page_size - 1)
+    if gap_low <= gap_high:
+        candidates.append(min(max(near_page, gap_low), gap_high))
+
+    candidates = sorted(set(candidates), key=lambda address: abs(address - near_page))
+    if not candidates:
+        raise RuntimeError("no free page within rel32 range of the target method")
+
+    mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+    for hint in candidates:
+        try:
+            address = remote_syscall(
+                libc, tid, syscall_address, SYS_MMAP,
+                (hint, page_size, PROT_READ | PROT_WRITE, mmap_flags, WORD_MASK, 0),
+            )
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOMEM):
+                continue
+            if exc.errno == errno.EINVAL:
+                raise RuntimeError(
+                    "target kernel does not support MAP_FIXED_NOREPLACE for near trampolines"
+                ) from exc
+            raise
+
+        if address != hint:
+            # Older kernels may ignore MAP_FIXED_NOREPLACE and treat the address
+            # as a hint. Never accept a mapping outside the verified gap.
+            try:
+                remote_syscall(libc, tid, syscall_address, SYS_MUNMAP, (address, page_size))
+            except Exception:
+                pass
+            continue
+
+        try:
+            code = code_prefix + relative_jump(address + len(code_prefix), resume_address)
+            if len(code) > page_size:
+                raise RuntimeError("relative trampoline exceeds its allocated page")
+            write_remote(libc, tid, address, code)
+            remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (address, page_size, PROT_READ | PROT_EXEC))
+            if read_remote(libc, tid, address, len(code)) != code:
+                raise RuntimeError("relative trampoline byte verification failed")
+            # Verify both branches before publishing the entry detour.
+            relative_jump(patch_site, address)
+            return address, page_size
+        except Exception:
+            try:
+                remote_syscall(libc, tid, syscall_address, SYS_MUNMAP, (address, page_size))
+            except Exception:
+                pass
+            raise
+
+    raise RuntimeError("could not reserve a free page within rel32 range of the target method")
+
+
 @dataclass
 class PlannedWrite:
     address: int
@@ -837,7 +938,7 @@ def build_writes_for_target(
     for op in target_ops:
         op_id = op.get("id", "<unnamed>")
         kind = op.get("kind")
-        if kind not in {"detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill", "dump"}:
+        if kind not in {"detour", "relative-detour", "rip-float", "rip-int", "replace", "nop", "write", "float", "fill", "dump"}:
             raise ValueError(f"operation {op_id}: unsupported kind {kind!r}")
         pattern_text = op.get("pattern")
         matches: list[int] = []
@@ -847,7 +948,7 @@ def build_writes_for_target(
             matches = find_pattern(code, pattern, mask)
             expected_count = int(op.get("matches", 1))
             if len(matches) != expected_count:
-                if kind == "detour" and op.get("already_pattern"):
+                if kind in {"detour", "relative-detour"} and op.get("already_pattern"):
                     already_pattern, already_mask = parse_pattern(op["already_pattern"])
                     already_hits = find_pattern(code, already_pattern, already_mask)
                     if len(already_hits) == 1:
@@ -886,6 +987,25 @@ def build_writes_for_target(
             jump = absolute_jump(trampoline)
             patch = jump + b"\x90" * (overwrite - len(jump))
             address = target_address + offset
+            original = code[offset:offset + overwrite]
+            writes.append(PlannedWrite(address, patch, original, op_id))
+        elif kind == "relative-detour":
+            offset = matches[0]
+            overwrite = int(op["overwrite"])
+            jump_size = 5
+            if overwrite < jump_size or overwrite > target_size - offset:
+                raise ValueError(
+                    f"operation {op_id}: relative-detour overwrite must be >={jump_size} and inside target method"
+                )
+            address = target_address + offset
+            resume = address + overwrite
+            asm_code = assemble_x64(op["asm"], parameters)
+            trampoline, size = allocate_relative_trampoline(
+                get_libc(), tid, syscall_address, pid, asm_code, address, resume
+            )
+            allocations.append((trampoline, size))
+            jump = relative_jump(address, trampoline)
+            patch = jump + b"\x90" * (overwrite - len(jump))
             original = code[offset:offset + overwrite]
             writes.append(PlannedWrite(address, patch, original, op_id))
         elif kind in {"rip-float", "rip-int"}:
