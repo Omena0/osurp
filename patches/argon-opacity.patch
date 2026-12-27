@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.9.3"
+version = "1.10.0"
 format = 1
 enabled = true
 author = "Omena0"
@@ -33,18 +33,28 @@ id = "circle-colour-callback"
 source = "perf-map"
 method_contains = ["ArgonMainCirclePiece", "<LoadComplete>b__23_1"]
 min_size = 0x100
+prejit = [
+  { assembly = "osu.Game.Rulesets.Osu", type = "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonMainCirclePiece", method = ".ctor", kind = "constructor", parameter_types = ["System.Boolean"] },
+  { assembly = "osu.Game.Rulesets.Osu", type = "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonMainCirclePiece", method = "<LoadComplete>b__23_1" }
+]
 
 [[targets]]
 id = "slider-ball-colour-callback"
 source = "perf-map"
 method_contains = ["ArgonSliderBall", "<LoadComplete>b__"]
 min_size = 0x40
+prejit = [
+  { assembly = "osu.Game.Rulesets.Osu", type = "osu.Game.Rulesets.Osu.Skinning.Argon.ArgonSliderBall", method = "<LoadComplete>b__10_0" }
+]
 
 [[targets]]
 id = "slider-body-transformer"
 source = "perf-map"
 method_contains = ["OsuArgonSkinTransformer", "GetDrawableComponent"]
 min_size = 0x100
+prejit = [
+  { assembly = "osu.Game.Rulesets.Osu", type = "osu.Game.Rulesets.Osu.Skinning.Argon.OsuArgonSkinTransformer", method = "GetDrawableComponent" }
+]
 
 [[operations]]
 id = "circle-alpha"
