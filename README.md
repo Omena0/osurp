@@ -43,13 +43,15 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-slider_body_alpha = 0.50
+circle_alpha = 0.30
+slider_head_alpha = 0.10
+slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.slider_body_alpha=0.65
+py osurp.py --set argon-opacity.slider_head_alpha=0.05
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
@@ -73,11 +75,14 @@ py osurp.py --validate
   `OsuArgonSkinTransformer.GetDrawableComponent`. The constructor's boolean is
   the authoritative discriminator: the transformer passes `true` for
   `HitCircle` and `false` for `SliderHeadHitCircle`.
-- The old circle-colour callback detour has been removed. It depended on
-  fragile register/SIMD preservation and modified an unrelated callback path.
-  The current patch dumps the constructor's JIT code for inspection so opacity
-  constants can be changed at the constructor's own Alpha assignment without
-  disturbing normal hit circles.
+- Argon uses the same `ArgonMainCirclePiece` drawable for both components,
+  but constructs it with distinct values: `true` for `HitCircle`, and
+  `false` for `SliderHeadHitCircle`. The constructor applies that value to
+  `outerFill.Alpha`. OSURP patches this exact assignment, selecting the
+  configured `circle_alpha` or `slider_head_alpha` independently.
+- The previous colour-callback detour and its register/SIMD save sequence are
+  gone. The constructor stub only reads the bool, loads one embedded float
+  constant into `xmm0`, and leaves the original Alpha setter call intact.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -108,10 +113,11 @@ contains:
 | `detour` | Redirect execution to an assembled trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
-Assembly blocks support typed parameter substitution. Detours are assembled
-with GNU `as` and require careful preservation of registers, flags, stack
-state, and ABI requirements. OSURP's Argon opacity patch no longer uses a
-detour for circle classification.
+Assembly blocks support typed parameter substitution. Detour entry and
+resume jumps use RIP-relative indirect branches and do not clobber a general-
+purpose register. The injected assembly must still preserve any registers and
+stack state it modifies and respect the ABI. The Argon constructor stub uses
+only `xmm0` and flags; it does not touch a GPR or the stack.
 
 See `patches/argon-opacity.patch` for a complete example.
 
