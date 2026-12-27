@@ -44,14 +44,14 @@ startup_gate_timeout = 15
 [patches.argon-opacity]
 enabled = true
 circle_combo_alpha = 0.15
-slider_head_combo_alpha = 0.15
+slider_ball_combo_alpha = 0.15
 slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.slider_head_combo_alpha=0.05
+py osurp.py --set argon-opacity.slider_ball_combo_alpha=0.05
 py osurp.py --set argon-opacity.circle_combo_alpha=0.15
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
@@ -73,17 +73,16 @@ py osurp.py --validate
   memory, before it is JIT-compiled. This makes the normal
   `DOTNET_STARTUP_HOOKS` mechanism available without changing osu!'s files.
 - The managed startup hook pre-JITs `ArgonMainCirclePiece(bool)`,
-  `OsuArgonSkinTransformer.GetDrawableComponent`, and the
-  `ArgonMainCirclePiece.<LoadComplete>b__23_1` accent-colour callback.
-- Normal hit circles and slider heads share the same Argon drawable and
-  accent-colour callback. The hook obtains the actual CLR instance-field offset
-  of `ArgonMainCirclePiece.drawableObject` and the runtime MethodTable for
-  `DrawableSliderHead`; OSURP compares the associated hit object's MethodTable
-  at callback time. This is stable across hit animations and repeated colour
-  changes, unlike testing the animated alpha of a visual child.
-- Circle and slider-head combo alpha are separate settings:
-  `circle_combo_alpha` and `slider_head_combo_alpha`. White border and number
-  are not assigned by the shared accent-colour callback and remain opaque.
+  the `ArgonMainCirclePiece.<LoadComplete>b__23_1` colour callback, and
+  ArgonSliderBall's generated `LoadComplete` callback.
+- The slider start circle is still an `ArgonMainCirclePiece`; the moving ball
+  is a different skin drawable, `ArgonSliderBall`, selected by
+  `OsuSkinComponents.SliderBall`. Its accent-coloured fill is separate from
+  its white border and direction icon.
+- `circle_combo_alpha` scales the colour alpha used by the main hit-circle
+  drawable (including slider start circles). `slider_ball_combo_alpha` is
+  reserved for the moving ball's combo-coloured fill. Its native callback is
+  dumped for inspection before the patch is enabled.
 
 The native profiler's diagnostics are written to
 `/tmp/osurp-profiler-PID.log`; managed startup-hook diagnostics are written to
@@ -112,6 +111,7 @@ contains:
 | `rip-float` | Patch a RIP-relative float constant |
 | `rip-int` | Patch a RIP-relative integer constant |
 | `detour` | Redirect execution to an assembled trampoline |
+| `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
 | `relative-detour` | Redirect execution through a nearby 5-byte `jmp rel32` trampoline |
 
 Signatures support exact bytes and nibble wildcards (`??`, `A?`, `?F`).
