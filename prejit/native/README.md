@@ -10,6 +10,14 @@ then loads `OSURP.PreJit.dll`.
 The profiler only uses the CoreCLR profiling API. It does not modify osu!'s
 AppImage, runtimeconfig, assemblies, or any other game files.
 
+The callback is registered for module-load events and disables ReadyToRun/NGen
+images. It only acts on the CoreLib module, locates the exact static
+`bool get_IsSupported()` method on `System.StartupHookProvider`, validates
+its metadata signature, and replaces the body with a three-byte tiny IL body
+(`ldc.i4.1; ret`). It fails closed if the type, method, or signature differs.
+The profiler writes a per-process log and a `/tmp/osurp-profiler-PID.ready`
+marker after the IL replacement succeeds.
+
 ## Build
 
 Run `bash prejit/native/build.sh`, or let `osurp.py` build it automatically.
