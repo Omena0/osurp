@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 
 public static class StartupHook
@@ -13,6 +14,7 @@ public static class StartupHook
         public string Type { get; set; } = "";
         public string Method { get; set; } = "";
         public string Kind { get; set; } = "method";
+        [JsonPropertyName("parameter_types")]
         public string[] ParameterTypes { get; set; } = Array.Empty<string>();
     }
 
@@ -175,9 +177,10 @@ public static class StartupHook
             }
 
             MethodBase target = candidates[0];
-            if (preparedMethods.TryAdd(target.MethodHandle, 0))
+            if (!preparedMethods.ContainsKey(target.MethodHandle))
             {
                 RuntimeHelpers.PrepareMethod(target.MethodHandle);
+                preparedMethods.TryAdd(target.MethodHandle, 0);
                 Log($"pre-JIT compiled {entry.Type}.{entry.Method}");
             }
             return true;
