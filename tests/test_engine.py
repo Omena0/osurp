@@ -202,7 +202,7 @@ class GenericEngineTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "wait failed"):
                 osurp.attach_all_threads(object(), 12345)
         self.assertEqual(
-            [call.args[0] for call in ptrace.call_args_list],
+            [call.args[1] for call in ptrace.call_args_list],
             [osurp.PTRACE_ATTACH, osurp.PTRACE_DETACH],
         )
 
@@ -316,6 +316,8 @@ class GenericEngineTests(unittest.TestCase):
                         pass
             osurp.PENDING_SIGNALS.clear()
             child.terminate()
+            if child.stdout is not None:
+                child.stdout.close()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
