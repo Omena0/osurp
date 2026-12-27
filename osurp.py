@@ -470,10 +470,10 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                                 expected_bytes = bytes.fromhex(operation["value_equals"])
                             except ValueError as exc:
                                 raise ValueError(f"operation {operation['id']!r}: value_equals is not valid hex") from exc
-                            if len(expected_bytes) != min(length, 8):
+                            if not 1 <= len(expected_bytes) <= min(length, 8):
                                 raise ValueError(
                                     f"operation {operation['id']!r}: bytes value_equals must contain "
-                                    f"exactly {min(length, 8)} bytes"
+                                    f"1 to {min(length, 8)} bytes"
                                 )
                     else:
                         is_float = value_type in {"f32", "f64"}
