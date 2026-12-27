@@ -153,7 +153,7 @@ def resolve_parameters(patch: dict[str, Any], overrides: dict[str, str]) -> dict
     for name, spec in patch.get("parameters", {}).items():
         kind = spec.get("type", "float")
         raw: Any = spec.get("default")
-        override = overrides.get(f"{patch['patch']['id']}.{name}", overrides.get(name))
+        override = overrides.get(f"{patch['patch']['id']}.{name}")
         if override is not None:
             raw = override
         if raw is None:
@@ -224,14 +224,21 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             document = tomllib.loads(raw_document.decode("utf-8"))
             content_sha256 = hashlib.sha256(raw_document).hexdigest()
             meta = document.get("patch")
-            if not isinstance(meta, dict) or not meta.get("id"):
-                raise ValueError("missing [patch].id")
+            if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not meta["id"]:
+                raise ValueError("[patch].id must be a non-empty string")
+            if not isinstance(meta.get("enabled", True), bool):
+                raise ValueError("[patch].enabled must be a boolean")
             if meta["id"] in seen:
                 raise ValueError(f"duplicate patch id {meta['id']!r}")
             seen.add(meta["id"])
-            patch_config = config.get("patches", {}).get(meta["id"], {})
+            configured_patch_tables = config.get("patches", {})
+            if not isinstance(configured_patch_tables, dict):
+                raise ValueError("[patches] in the OSURP config must be a table")
+            patch_config = configured_patch_tables.get(meta["id"], {})
             if not isinstance(patch_config, dict):
                 raise ValueError(f"config section [patches.{meta['id']}] must be a table")
+            if "enabled" in patch_config and not isinstance(patch_config["enabled"], bool):
+                raise ValueError(f"[patches.{meta['id']}].enabled must be a boolean")
             if not patch_config.get("enabled", meta.get("enabled", True)):
                 print(f"[skip] {meta['id']}: disabled in config or patch metadata")
                 continue
@@ -243,22 +250,41 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 raise ValueError("targets and operations must be arrays of tables")
             if not targets or not operations:
                 raise ValueError("patch needs at least one [[targets]] and [[operations]] entry")
-            target_ids = {target.get("id") for target in targets}
-            if None in target_ids or len(target_ids) != len(targets):
-                raise ValueError("target IDs must be present and unique")
+            if not all(isinstance(target, dict) for target in targets):
+                raise ValueError("each [[targets]] entry must be a table")
+            target_id_list = [target.get("id") for target in targets]
+            if any(not isinstance(target_id, str) or not target_id for target_id in target_id_list):
+                raise ValueError("target IDs must be non-empty strings")
+            target_ids = set(target_id_list)
+            if len(target_ids) != len(target_id_list):
+                raise ValueError("target IDs must be unique")
+            if not all(isinstance(operation, dict) for operation in operations):
+                raise ValueError("each [[operations]] entry must be a table")
             operation_targets = {operation.get("target") for operation in operations}
             for target in targets:
                 if target.get("source", "perf-map") != "perf-map":
                     raise ValueError(f"target {target['id']!r}: this build supports source='perf-map' only")
-                selectors = [key for key in ("method", "method_contains", "method_regex") if target.get(key)]
+                selectors = [
+                    key for key in ("method", "method_contains", "method_regex")
+                    if key in target
+                ]
                 if len(selectors) != 1:
                     raise ValueError(f"target {target['id']!r} must define exactly one method selector")
-                if selectors[0] == "method_contains" and (
-                    not isinstance(target["method_contains"], list)
-                    or not all(isinstance(part, str) and part for part in target["method_contains"])
-                ):
-                    raise ValueError(f"target {target['id']!r}: method_contains must be a non-empty string array")
-                if selectors[0] == "method_regex":
+                selector = selectors[0]
+                if selector == "method":
+                    if not isinstance(target["method"], str) or not target["method"]:
+                        raise ValueError(f"target {target['id']!r}: method must be a non-empty string")
+                elif selector == "method_contains":
+                    fragments = target["method_contains"]
+                    if (
+                        not isinstance(fragments, list)
+                        or not fragments
+                        or not all(isinstance(part, str) and part for part in fragments)
+                    ):
+                        raise ValueError(f"target {target['id']!r}: method_contains must be a non-empty string array")
+                else:
+                    if not isinstance(target["method_regex"], str) or not target["method_regex"]:
+                        raise ValueError(f"target {target['id']!r}: method_regex must be a non-empty string")
                     re.compile(target["method_regex"])
                 selection = target.get("selection", "unique")
                 if selection not in {"unique", "first", "last"}:
@@ -266,8 +292,19 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         f"target {target['id']!r}: selection must be 'unique', 'first', or 'last'"
                     )
                 dependencies = target.get("requires", [])
-                if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
+                if not isinstance(dependencies, list) or not all(
+                    isinstance(item, str) and item for item in dependencies
+                ):
                     raise ValueError(f"target {target['id']!r}: requires must be a string array")
+                if len(set(dependencies)) != len(dependencies):
+                    raise ValueError(f"target {target['id']!r}: requires contains duplicate IDs")
+                if target["id"] in dependencies:
+                    raise ValueError(f"target {target['id']!r} cannot require itself")
+                minimum_size = int(target.get("min_size", 1))
+                if minimum_size < 1:
+                    raise ValueError(f"target {target['id']!r}: min_size must be positive")
+                if "discovery_only" in target and not isinstance(target["discovery_only"], bool):
+                    raise ValueError(f"target {target['id']!r}: discovery_only must be boolean")
                 missing_dependencies = set(dependencies) - target_ids
                 if missing_dependencies:
                     raise ValueError(f"target {target['id']!r} has unknown dependencies: {sorted(missing_dependencies)}")
@@ -294,6 +331,30 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                         or not all(isinstance(item, str) and item for item in parameter_types)
                     ):
                         raise ValueError(f"target {target['id']!r}: parameter_types must be a string array")
+            # Reject dependency cycles before target discovery begins.
+            dependency_graph = {target["id"]: target.get("requires", []) for target in targets}
+            visited_dependencies: set[str] = set()
+            visiting_dependencies: set[str] = set()
+
+            def visit_dependency(target_id: str) -> None:
+                if target_id in visited_dependencies:
+                    return
+                if target_id in visiting_dependencies:
+                    raise ValueError(f"target dependency cycle includes {target_id!r}")
+                visiting_dependencies.add(target_id)
+                for dependency_id in dependency_graph[target_id]:
+                    visit_dependency(dependency_id)
+                visiting_dependencies.remove(target_id)
+                visited_dependencies.add(target_id)
+
+            for target_id in dependency_graph:
+                visit_dependency(target_id)
+
+            parameters = document.get("parameters", {})
+            if not isinstance(parameters, dict):
+                raise ValueError("[parameters] must contain named tables")
+            default_parameters = resolve_parameters(document, {})
+
             supported_operations = {
                 "detour", "relative-detour", "rip-float", "rip-int",
                 "replace", "nop", "write", "float", "fill", "dump",
@@ -310,6 +371,12 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 "fill": ("offset", "length"),
                 "dump": (),
             }
+            operation_ids = [operation.get("id") for operation in operations]
+            if any(not isinstance(operation_id, str) or not operation_id for operation_id in operation_ids):
+                raise ValueError("operation IDs must be non-empty strings")
+            if len(set(operation_ids)) != len(operation_ids):
+                raise ValueError("operation IDs must be unique within a patch")
+
             for operation in operations:
                 if operation.get("target") not in target_ids:
                     raise ValueError(f"operation {operation.get('id')!r} references unknown target {operation.get('target')!r}")
@@ -321,13 +388,86 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(
                         f"operation {operation.get('id')!r}: missing required field(s): {', '.join(missing)}"
                     )
-                if kind in {"detour", "relative-detour"}:
-                    assemble_x64(operation["asm"], resolve_parameters(document, {}))
-                if "pattern" in operation:
-                    parse_pattern(operation["pattern"])
-                if int(operation.get("matches", 1)) < 1:
+                matches = int(operation.get("matches", 1))
+                if matches < 1:
                     raise ValueError(f"operation {operation.get('id')!r}: matches must be positive")
-            unknown_config = set(patch_config) - {"enabled"} - set(document.get("parameters", {}))
+                pattern_bytes = None
+                if "pattern" in operation:
+                    if not isinstance(operation["pattern"], str):
+                        raise ValueError(f"operation {operation.get('id')!r}: pattern must be a string")
+                    pattern_bytes, _ = parse_pattern(operation["pattern"])
+                if "already_pattern" in operation:
+                    parse_pattern(operation["already_pattern"])
+
+                if kind in {"detour", "relative-detour"}:
+                    overwrite = int(operation["overwrite"])
+                    minimum_overwrite = len(absolute_jump(0)) if kind == "detour" else 5
+                    if overwrite < minimum_overwrite:
+                        raise ValueError(
+                            f"operation {operation['id']!r}: overwrite must be at least {minimum_overwrite}"
+                        )
+                    if pattern_bytes is None or len(pattern_bytes) < overwrite:
+                        raise ValueError(
+                            f"operation {operation['id']!r}: signature must cover the entire overwritten span"
+                        )
+                    assemble_x64(operation["asm"], default_parameters)
+
+                elif kind == "replace":
+                    replacement = parse_hex_template(operation["bytes"], default_parameters)
+                    if pattern_bytes is None or len(replacement) != len(pattern_bytes):
+                        raise ValueError(
+                            f"operation {operation['id']!r}: replacement must match the signature length"
+                        )
+
+                elif kind == "write":
+                    parse_hex_template(operation["bytes"], default_parameters)
+
+                elif kind == "float":
+                    value_ref = operation["value"]
+                    value = default_parameters[value_ref] if isinstance(value_ref, str) and value_ref in default_parameters else value_ref
+                    value = parse_float(value, f"operation {operation['id']!r} value")
+                    f32_bits(value)
+
+                elif kind == "fill":
+                    if int(operation["length"]) <= 0:
+                        raise ValueError(f"operation {operation['id']!r}: length must be positive")
+                    fill_byte = int(operation.get("byte", 0x90))
+                    if not 0 <= fill_byte <= 0xFF:
+                        raise ValueError(f"operation {operation['id']!r}: byte must be between 0 and 255")
+
+                elif kind == "nop":
+                    length = int(operation.get("length", len(pattern_bytes or b"")))
+                    if length <= 0 or pattern_bytes is None or length > len(pattern_bytes):
+                        raise ValueError(
+                            f"operation {operation['id']!r}: NOP length must be positive and covered by its signature"
+                        )
+
+                elif kind in {"rip-float", "rip-int"}:
+                    displacement_offset = int(operation.get("displacement_offset", 4))
+                    instruction_size = int(operation.get("instruction_size", 8))
+                    if (
+                        displacement_offset < 0
+                        or instruction_size < displacement_offset + 4
+                        or pattern_bytes is None
+                        or instruction_size > len(pattern_bytes)
+                    ):
+                        raise ValueError(
+                            f"operation {operation['id']!r}: signature must cover the complete RIP-relative instruction"
+                        )
+                    value_ref = operation["value"]
+                    value = default_parameters[value_ref] if isinstance(value_ref, str) and value_ref in default_parameters else value_ref
+                    if kind == "rip-float":
+                        f32_bits(parse_float(value, f"operation {operation['id']!r} value"))
+                    else:
+                        width = int(operation.get("width", 4))
+                        if width not in {1, 2, 4, 8}:
+                            raise ValueError(f"operation {operation['id']!r}: width must be 1, 2, 4, or 8")
+                        parsed_integer = int(value, 0) if isinstance(value, str) else int(value)
+                        parsed_integer.to_bytes(width, "little", signed=bool(operation.get("signed", False)))
+
+                if "expect" in operation and not isinstance(operation["expect"], list):
+                    raise ValueError(f"operation {operation['id']!r}: expect must be an array")
+            unknown_config = set(patch_config) - {"enabled"} - set(parameters)
             if unknown_config:
                 raise ValueError(f"unknown config parameter(s): {', '.join(sorted(unknown_config))}")
             merged_overrides = {f"{meta['id']}.{key}": str(value) for key, value in patch_config.items() if key != "enabled"}
@@ -343,6 +483,24 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 print(f"[parameters] {meta['id']}: {rendered}")
         except Exception as exc:
             fail(f"invalid patch {path.name}: {exc}")
+    configured_patches = config.get("patches", {})
+    if not isinstance(configured_patches, dict):
+        fail("[patches] in the OSURP config must be a table")
+    unknown_patches = set(configured_patches) - seen
+    if unknown_patches:
+        fail("configuration references unknown patch IDs: " + ", ".join(sorted(unknown_patches)))
+
+    known_parameters = {
+        f"{patch_id}.{name}"
+        for patch_path in directory.glob("*.patch")
+        for patch_document in [tomllib.loads(patch_path.read_text(encoding="utf-8"))]
+        for patch_id in [patch_document.get("patch", {}).get("id")]
+        if isinstance(patch_id, str)
+        for name in patch_document.get("parameters", {})
+    }
+    unknown_overrides = set(overrides) - known_parameters
+    if unknown_overrides:
+        fail("unknown patch parameter override(s): " + ", ".join(sorted(unknown_overrides)))
     return loaded
 
 
