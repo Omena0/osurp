@@ -111,10 +111,13 @@ class GenericEngineTests(unittest.TestCase):
             [
                 sys.executable,
                 "-c",
-                "import signal, time; signal.signal(signal.SIGUSR1, signal.SIG_IGN); time.sleep(60)",
+                "import signal, time; signal.signal(signal.SIGUSR1, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)",
             ],
             env=env,
+            stdout=subprocess.PIPE,
+            text=True,
         )
+        self.assertEqual(child.stdout.readline().strip(), "ready")
         tids: list[int] = []
         osurp.PENDING_SIGNALS.clear()
         try:
