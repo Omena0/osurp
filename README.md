@@ -43,16 +43,16 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-circle_combo_alpha = 0.15
-slider_ball_combo_alpha = 0.15
+circle_alpha = 0.15
+slider_ball_alpha = 0.15
 slider_body_alpha = 0.15
 ```
 
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.slider_ball_combo_alpha=0.05
-py osurp.py --set argon-opacity.circle_combo_alpha=0.15
+py osurp.py --set argon-opacity.slider_ball_alpha=0.05
+py osurp.py --set argon-opacity.circle_alpha=0.15
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
@@ -79,8 +79,8 @@ py osurp.py --validate
   is a different skin drawable, `ArgonSliderBall`, selected by
   `OsuSkinComponents.SliderBall`. Its accent-coloured fill is separate from
   its white border and direction icon.
-- `circle_combo_alpha` scales the colour alpha used by the main hit-circle
-  drawable (including slider start circles). `slider_ball_combo_alpha` is
+- `circle_alpha` scales the colour alpha used by the main hit-circle
+  drawable (including slider start circles). `slider_ball_alpha` is
   reserved for the moving ball's combo-coloured fill. Its native callback is
   dumped for inspection before the patch is enabled.
 
