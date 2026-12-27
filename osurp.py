@@ -1636,7 +1636,7 @@ def build_writes_for_target(
                     f"operation {op_id} instruction filter",
                 )
             watch_ranges.append({
-                "id": op_id,
+                "id": op.get("_watch_id", op_id),
                 "address": target_address + offset,
                 "length": length,
                 "target_address": target_address,
@@ -1869,7 +1869,7 @@ def apply_target_patch(
         if debug_enabled:
             for write in writes:
                 watch_ranges.append({
-                    "id": f"debug:{write.label}",
+                    "id": f"debug:{target_address:x}:{write.label}",
                     "address": write.address,
                     "length": len(write.data),
                     "target_address": target_address,
@@ -2016,7 +2016,10 @@ def helper_main(args: list[str]) -> int:
         fail("patch file changed after validation; refusing to execute an unvalidated patch")
     doc = tomllib.loads(raw_document.decode("utf-8"))
     ops = [dict(op) for op in doc.get("operations", []) if op.get("target") == target_id]
+    patch_id = doc.get("patch", {}).get("id", "patch")
     for operation in ops:
+        if operation.get("kind") == "watch":
+            operation["_watch_id"] = f"{patch_id}/{operation['id']}"
         if operation.get("kind") == "watch" and operation.get("output"):
             output = Path(operation["output"]).expanduser()
             if not output.is_absolute():
@@ -2480,7 +2483,7 @@ if __name__ == "__main__":
                         "timestamp_ns": time.time_ns(),
                         "access": "watcher_error",
                         "error": str(exc),
-                    }, separators=(",", ":")) + "\\n")
+                    }, separators=(",", ":")) + "\n")
             except OSError:
                 pass
             print(f"[debug watcher error] {exc}", file=sys.stderr)
