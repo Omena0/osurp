@@ -1,6 +1,5 @@
 
 # Todo
 
-- Convert into library with generic cli
-- Seperate osu-specific cli
-- Add type hints
+- [ ] Expand type hints across the runtime backend and watcher.
+- [ ] Add packaging metadata and installation documentation.
