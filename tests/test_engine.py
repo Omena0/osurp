@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -97,6 +102,96 @@ class GenericEngineTests(unittest.TestCase):
     def test_external_assembly_relocations_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "unresolved relocations"):
             osurp.assemble_x64("call external_symbol", {})
+
+    def test_ptrace_remote_syscall_memory_protection_and_signal_delivery(self):
+        session = "osurp-integration-test"
+        env = os.environ.copy()
+        env["OSURP_SESSION_ID"] = session
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGUSR1, signal.SIG_IGN); time.sleep(60)",
+            ],
+            env=env,
+        )
+        tids: list[int] = []
+        osurp.PENDING_SIGNALS.clear()
+        try:
+            libc = osurp.get_libc()
+            tids = osurp.attach_all_threads(libc, child.pid)
+            osurp.verify_process_identity(child.pid, osurp.process_start_time(child.pid), session)
+            tid = child.pid if child.pid in tids else tids[0]
+            syscall_address = osurp.find_vdso_syscall(libc, tid, child.pid)
+            self.assertEqual(
+                osurp.remote_syscall(libc, tid, syscall_address, 39, ()),
+                child.pid,
+            )
+
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            page = osurp.remote_syscall(
+                libc, tid, syscall_address, osurp.SYS_MMAP,
+                (0, page_size, osurp.PROT_READ | osurp.PROT_WRITE,
+                 osurp.MAP_PRIVATE | osurp.MAP_ANONYMOUS, osurp.WORD_MASK, 0),
+            )
+            original = b"OSURP"
+            osurp.write_remote(libc, tid, page, original)
+            self.assertEqual(osurp.read_remote(libc, tid, page, len(original)), original)
+
+            osurp.remote_syscall(
+                libc, tid, syscall_address, osurp.SYS_MPROTECT,
+                (page, page_size, osurp.PROT_READ | osurp.PROT_EXEC),
+            )
+            changed: list[tuple[int, int]] = []
+            replacement = b"PATCH"
+            osurp.mprotect_pages(
+                libc, tid, syscall_address, child.pid,
+                [(page, replacement)], changed,
+            )
+            mapping = next(
+                item for item in osurp.process_mappings(child.pid)
+                if item[0] <= page < item[1]
+            )
+            self.assertIn("w", mapping[2])
+            self.assertNotIn("x", mapping[2])
+            osurp.write_remote(libc, tid, page, replacement)
+            self.assertEqual(osurp.read_remote(libc, tid, page, len(replacement)), replacement)
+            osurp.restore_protections(libc, tid, syscall_address, changed)
+            mapping = next(
+                item for item in osurp.process_mappings(child.pid)
+                if item[0] <= page < item[1]
+            )
+            self.assertIn("x", mapping[2])
+            self.assertNotIn("w", mapping[2])
+            osurp.remote_syscall(
+                libc, tid, syscall_address, osurp.SYS_MUNMAP, (page, page_size),
+            )
+
+            os.kill(child.pid, signal.SIGUSR1)
+            with self.assertRaisesRegex(RuntimeError, "SIGUSR1"):
+                osurp.remote_syscall(libc, tid, syscall_address, 39, ())
+            self.assertEqual(osurp.PENDING_SIGNALS.get(tid), signal.SIGUSR1)
+            errors = osurp.detach_all(libc, tids)
+            tids = []
+            self.assertEqual(errors, [])
+            time.sleep(0.05)
+            self.assertIsNone(child.poll())
+            self.assertFalse(osurp.PENDING_SIGNALS)
+        finally:
+            if tids:
+                errors = osurp.detach_all(osurp.get_libc(), tids)
+                if errors:
+                    try:
+                        os.kill(child.pid, signal.SIGSTOP)
+                    except ProcessLookupError:
+                        pass
+            osurp.PENDING_SIGNALS.clear()
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":
