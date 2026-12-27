@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
-"""osu! Runtime Patcher (OSURP)
+"""Runtime JIT patcher for Linux x86-64.
 
-Loads declarative .patch files, launches the official osu! AppImage and applies
-validated patches to matching .NET JIT methods as they appear in perf maps.
-
-Linux x86_64 only. No game files are modified.
+Loads declarative patch files, launches or attaches to an instrumented CoreCLR
+process, discovers methods from perf maps, and applies validated memory changes.
+No target application files are modified.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
 import errno
+import json
 import math
 import os
 import platform
 import re
 import shutil
+import shlex
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
 VERSION = "0.3.0"
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_GAME_DIR = Path.home() / "osu"
 DEFAULT_PATCH_DIR = BASE_DIR / "patches"
 DEFAULT_CONFIG = BASE_DIR / "osurp.toml"
 POLL_INTERVAL = 0.02
@@ -70,12 +71,13 @@ def f32_bits(value: float) -> int:
 
 
 def parse_float(value: Any, label: str) -> float:
+    """Parse any finite float; parameter-specific bounds belong to the patch schema."""
     try:
         result = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{label}: expected a floating-point number")
-    if not math.isfinite(result) or not 0.0 <= result <= 1.0:
-        raise ValueError(f"{label}: value must be finite and between 0.0 and 1.0")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}: expected a floating-point number") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{label}: value must be finite")
     return result
 
 
@@ -155,8 +157,10 @@ def resolve_parameters(patch: dict[str, Any], overrides: dict[str, str]) -> dict
             raise ValueError(f"parameter {name!r} has no default")
         if kind == "float":
             value = parse_float(raw, f"{patch['patch']['id']}.{name}")
-            low = float(spec.get("min", 0.0))
-            high = float(spec.get("max", 1.0))
+            low = float(spec.get("min", -sys.float_info.max))
+            high = float(spec.get("max", sys.float_info.max))
+            if not math.isfinite(low) or not math.isfinite(high) or low > high:
+                raise ValueError(f"parameter {name!r}: invalid bounds [{low}, {high}]")
             if not low <= value <= high:
                 raise ValueError(f"parameter {name!r} must be between {low} and {high}")
             result[name] = value
@@ -229,6 +233,8 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 raise ValueError(f"unsupported patch format version {meta.get('format')!r}")
             targets = document.get("targets", [])
             operations = document.get("operations", [])
+            if not isinstance(targets, list) or not isinstance(operations, list):
+                raise ValueError("targets and operations must be arrays of tables")
             if not targets or not operations:
                 raise ValueError("patch needs at least one [[targets]] and [[operations]] entry")
             target_ids = {target.get("id") for target in targets}
@@ -238,18 +244,78 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
             for target in targets:
                 if target.get("source", "perf-map") != "perf-map":
                     raise ValueError(f"target {target['id']!r}: this build supports source='perf-map' only")
-                if not any(target.get(key) for key in ("method", "method_contains", "method_regex")):
-                    raise ValueError(f"target {target['id']!r} needs method, method_contains, or method_regex")
-                missing_dependencies = set(target.get("requires", [])) - target_ids
+                selectors = [key for key in ("method", "method_contains", "method_regex") if target.get(key)]
+                if len(selectors) != 1:
+                    raise ValueError(f"target {target['id']!r} must define exactly one method selector")
+                if selectors[0] == "method_contains" and (
+                    not isinstance(target["method_contains"], list)
+                    or not all(isinstance(part, str) and part for part in target["method_contains"])
+                ):
+                    raise ValueError(f"target {target['id']!r}: method_contains must be a non-empty string array")
+                if selectors[0] == "method_regex":
+                    re.compile(target["method_regex"])
+                dependencies = target.get("requires", [])
+                if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
+                    raise ValueError(f"target {target['id']!r}: requires must be a string array")
+                missing_dependencies = set(dependencies) - target_ids
                 if missing_dependencies:
                     raise ValueError(f"target {target['id']!r} has unknown dependencies: {sorted(missing_dependencies)}")
                 if target.get("discovery_only") and target["id"] in operation_targets:
                     raise ValueError(f"discovery-only target {target['id']!r} must not have operations")
                 if not target.get("discovery_only") and target["id"] not in operation_targets:
                     raise ValueError(f"target {target['id']!r} has no operations; mark it discovery_only if it is a dependency")
+                pre_jit = target.get("prejit", [])
+                if not isinstance(pre_jit, list):
+                    raise ValueError(f"target {target['id']!r}: prejit must be an array of tables")
+                for spec in pre_jit:
+                    if not isinstance(spec, dict) or not all(
+                        isinstance(spec.get(key), str) and spec[key]
+                        for key in ("assembly", "type", "method")
+                    ):
+                        raise ValueError(
+                            f"target {target['id']!r}: each prejit entry needs assembly, type, and method strings"
+                        )
+                    if spec.get("kind", "method") not in {"method", "constructor"}:
+                        raise ValueError(f"target {target['id']!r}: prejit kind must be 'method' or 'constructor'")
+                    parameter_types = spec.get("parameter_types")
+                    if parameter_types is not None and (
+                        not isinstance(parameter_types, list)
+                        or not all(isinstance(item, str) and item for item in parameter_types)
+                    ):
+                        raise ValueError(f"target {target['id']!r}: parameter_types must be a string array")
+            supported_operations = {
+                "detour", "relative-detour", "rip-float", "rip-int",
+                "replace", "nop", "write", "float", "fill", "dump",
+            }
+            required_fields = {
+                "detour": ("pattern", "overwrite", "asm"),
+                "relative-detour": ("pattern", "overwrite", "asm"),
+                "rip-float": ("pattern", "value"),
+                "rip-int": ("pattern", "value"),
+                "replace": ("pattern", "bytes"),
+                "nop": ("pattern",),
+                "write": ("offset", "bytes"),
+                "float": ("offset", "value"),
+                "fill": ("offset", "length"),
+                "dump": (),
+            }
             for operation in operations:
                 if operation.get("target") not in target_ids:
                     raise ValueError(f"operation {operation.get('id')!r} references unknown target {operation.get('target')!r}")
+                kind = operation.get("kind")
+                if kind not in supported_operations:
+                    raise ValueError(f"operation {operation.get('id')!r}: unsupported kind {kind!r}")
+                missing = [field for field in required_fields[kind] if field not in operation]
+                if missing:
+                    raise ValueError(
+                        f"operation {operation.get('id')!r}: missing required field(s): {', '.join(missing)}"
+                    )
+                if kind in {"detour", "relative-detour"}:
+                    assemble_x64(operation["asm"], resolve_parameters(document, {}))
+                if "pattern" in operation:
+                    parse_pattern(operation["pattern"])
+                if int(operation.get("matches", 1)) < 1:
+                    raise ValueError(f"operation {operation.get('id')!r}: matches must be positive")
             unknown_config = set(patch_config) - {"enabled"} - set(document.get("parameters", {}))
             if unknown_config:
                 raise ValueError(f"unknown config parameter(s): {', '.join(sorted(unknown_config))}")
@@ -265,21 +331,66 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                 )
                 print(f"[parameters] {meta['id']}: {rendered}")
         except Exception as exc:
-            print(f"[invalid] {path.name}: {exc}", file=sys.stderr)
+            fail(f"invalid patch {path.name}: {exc}")
     return loaded
 
 
-def find_appimage(game_dir: Path, explicit: Path | None = None) -> Path:
-    if explicit is not None:
-        path = explicit.expanduser().resolve()
+def resolve_launch_command(command: str | list[str], working_directory: Path | None = None) -> tuple[list[str], Path]:
+    """Resolve a configured argv without invoking a shell."""
+    if isinstance(command, str):
+        argv = shlex.split(command)
+    elif isinstance(command, list) and all(isinstance(item, str) for item in command):
+        argv = list(command)
     else:
-        matches = [p for p in game_dir.iterdir() if p.is_file() and p.name.lower() == "osu.appimage"] if game_dir.is_dir() else []
-        if len(matches) != 1:
-            fail(f"could not uniquely find osu.AppImage in {game_dir}; use --game")
-        path = matches[0].resolve()
-    if not path.is_file() or not os.access(path, os.X_OK):
-        fail(f"AppImage does not exist or is not executable: {path}")
-    return path
+        raise ValueError("general.command must be a command string or an array of strings")
+    if not argv:
+        raise ValueError("general.command cannot be empty")
+
+    executable = Path(argv[0]).expanduser()
+    if executable.is_absolute() or "/" in argv[0]:
+        resolved = executable.resolve()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise ValueError(f"command is not an executable file: {resolved}")
+        argv[0] = str(resolved)
+    else:
+        located = shutil.which(argv[0])
+        if located is None:
+            raise ValueError(f"executable was not found on PATH: {argv[0]}")
+        argv[0] = located
+
+    cwd = (working_directory or Path.cwd()).expanduser().resolve()
+    if not cwd.is_dir():
+        raise ValueError(f"working directory does not exist: {cwd}")
+    return argv, cwd
+
+
+def create_prejit_plan_file(patches: list[LoadedPatch]) -> Path:
+    """Materialize patch-declared reflection pre-JIT targets for the startup hook."""
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for patch in patches:
+        for target in patch.document.get("targets", []):
+            for spec in target.get("prejit", []):
+                entry = {
+                    "assembly": spec["assembly"],
+                    "type": spec["type"],
+                    "method": spec["method"],
+                    "kind": spec.get("kind", "method"),
+                    "parameter_types": spec.get("parameter_types", []),
+                }
+                identity = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                if identity not in seen:
+                    seen.add(identity)
+                    entries.append(entry)
+
+    descriptor, filename = tempfile.mkstemp(prefix="osurp-prejit-plan-", suffix=".json")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(entries, stream, separators=(",", ":"))
+    except Exception:
+        Path(filename).unlink(missing_ok=True)
+        raise
+    return Path(filename)
 
 
 def ensure_startup_hook() -> Path:
@@ -294,7 +405,7 @@ def ensure_startup_hook() -> Path:
 
     dotnet = shutil.which("dotnet")
     if dotnet is None:
-        fail("OSURP's pre-JIT hook needs the .NET SDK. Install the SDK matching osu!'s bundled runtime, then rerun OSURP.")
+        fail("OSURP's pre-JIT hook needs the .NET SDK compatible with the target CoreCLR runtime.")
     print("[build] Compiling OSURP pre-JIT startup hook...")
     result = subprocess.run(
         [dotnet, "build", str(project), "--configuration", "Release", "--output", str(output), "--nologo"],
@@ -361,8 +472,10 @@ def read_process_environment(pid: int) -> dict[str, str]:
     return result
 
 
-def find_running_osu_instances() -> list[int]:
-    """Find live AppImage-hosted osu! CoreCLR processes, not the AppImage launcher stub."""
+def find_instrumented_runtime_processes(startup_hook: Path, native_profiler: Path) -> list[int]:
+    """Find CoreCLR processes configured with this OSURP profiler and startup hook."""
+    expected_profiler = str(native_profiler.resolve())
+    expected_hook = str(startup_hook.resolve())
     found: list[int] = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
@@ -372,9 +485,36 @@ def find_running_osu_instances() -> list[int]:
             maps = Path(f"/proc/{pid}/maps").read_text(errors="replace")
         except OSError:
             continue
-        if "/.mount_osu." in maps and "libcoreclr.so" in maps and "/usr/bin/osu!" in maps:
+        if "libcoreclr.so" not in maps:
+            continue
+        env = read_process_environment(pid)
+        hook_paths = env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep)
+        if (
+            env.get("CORECLR_PROFILER") == PROFILER_CLSID
+            and env.get("CORECLR_PROFILER_PATH_64") == expected_profiler
+            and expected_hook in hook_paths
+            and env.get("OSURP_SESSION_ID")
+        ):
             found.append(pid)
-    return sorted(set(found))
+    return sorted(found)
+
+
+def find_session_runtime_processes(session_id: str) -> list[int]:
+    """Find live CoreCLR processes carrying a specific OSURP launch session."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
+            continue
+        try:
+            maps = Path(f"/proc/{pid}/maps").read_text(errors="replace")
+        except OSError:
+            continue
+        if "libcoreclr.so" in maps:
+            found.append(pid)
+    return sorted(found)
 
 
 def process_has_osurp_environment(
@@ -391,6 +531,9 @@ def process_has_osurp_environment(
     for key, expected in required.items():
         if env.get(key) != expected:
             return False, f"{key} is not set to {expected}"
+
+    if not env.get("OSURP_SESSION_ID"):
+        return False, "OSURP session identifier is missing"
 
     profiler_path = str(native_profiler.resolve())
     if env.get("CORECLR_PROFILER_PATH_64") != profiler_path:
@@ -424,25 +567,7 @@ def refresh_sudo_ticket() -> None:
     if os.geteuid() != 0:
         result = subprocess.run(["sudo", "-n", "-v"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode != 0:
-            fail("sudo authentication expired; close osu! and restart OSURP")
-
-
-def process_is_related(pid: int, launcher_pid: int) -> bool:
-    """Accept the launcher itself or a descendant process."""
-    current = pid
-    for _ in range(12):
-        if current == launcher_pid:
-            return True
-        try:
-            stat = Path(f"/proc/{current}/stat").read_text()
-            close = stat.rfind(")")
-            fields = stat[close + 2:].split()
-            current = int(fields[1])  # ppid follows state
-        except (OSError, ValueError, IndexError):
-            return False
-        if current <= 1:
-            return False
-    return False
+            fail("sudo authentication expired; close the target process and restart OSURP")
 
 
 def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
@@ -497,7 +622,7 @@ def target_matches(target: dict[str, Any], name: str) -> bool:
     raise ValueError(f"target {target.get('id')!r} needs method, method_contains, or method_regex")
 
 
-def find_target_entries(launcher_pid: int, started_ns: int, targets: list[tuple[str, dict[str, Any]]]) -> dict[str, tuple[int, int, int, Path, str]]:
+def find_target_entries(session_id: str, started_ns: int, targets: list[tuple[str, dict[str, Any]]]) -> dict[str, tuple[int, int, int, Path, str]]:
     """Find targets across all loaded patches; IDs are namespaced by patch ID."""
     found: dict[str, tuple[int, int, int, Path, str]] = {}
     for path in Path("/tmp").glob("perf-*.map"):
@@ -511,7 +636,7 @@ def find_target_entries(launcher_pid: int, started_ns: int, targets: list[tuple[
         if not match:
             continue
         pid = int(match.group(1))
-        if not Path(f"/proc/{pid}").exists() or not process_is_related(pid, launcher_pid):
+        if not Path(f"/proc/{pid}").exists() or read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
             continue
         entries = parse_perf_map(path)
         for patch_id, target in targets:
@@ -529,7 +654,7 @@ def find_target_entries(launcher_pid: int, started_ns: int, targets: list[tuple[
 
 
 def diagnose_unresolved_targets(
-    launcher_pid: int,
+    session_id: str,
     started_ns: int,
     targets: list[tuple[str, dict[str, Any]]],
     resolved_keys: set[str],
@@ -546,7 +671,7 @@ def diagnose_unresolved_targets(
         except OSError:
             continue
         pid = int(match.group(1))
-        if not Path(f"/proc/{pid}").exists() or not process_is_related(pid, launcher_pid):
+        if not Path(f"/proc/{pid}").exists() or read_process_environment(pid).get("OSURP_SESSION_ID") != session_id:
             continue
         entries.extend((pid, address, size, name) for address, size, name in parse_perf_map(path))
 
@@ -1168,18 +1293,20 @@ def run_privileged_patch(
 def print_patch_help() -> None:
     print("""OSURP .patch format (TOML)
 
-Each .patch file has [patch], optional [parameters.*], [[targets]], and
-[[operations]] sections. Targets identify JIT methods using perf-map names.
-Operations support detour, rip-float, rip-int, replace, nop, write, float,
-and fill. See patches/argon-opacity.patch and README.md for examples.
+Each .patch file contains [patch] metadata, optional [parameters.*], [[targets]],
+and [[operations]]. Targets select JIT methods from perf-map symbols. A target
+may declare a prejit array to have the managed startup hook compile a method
+before normal initialization. Operations describe memory writes, signature
+replacements, RIP-relative data updates, dumps, or assembled detours.
+See the documentation and patches/ for complete examples.
 """)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Load and apply .patch files to osu!lazer JIT code")
+    parser = argparse.ArgumentParser(description="Discover JIT methods and apply declarative runtime patches")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="OSURP TOML config file")
-    parser.add_argument("--game", type=Path, help="AppImage path (default: configured game or ~/osu/osu.AppImage)")
-    parser.add_argument("--game-dir", type=Path, help="directory containing osu.AppImage")
+    parser.add_argument("--launch", nargs="+", metavar="ARG", help="command and arguments to launch instead of general.command")
+    parser.add_argument("--cwd", type=Path, help="working directory for the launched command")
     parser.add_argument("--patch-dir", type=Path, help="directory containing *.patch files")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE", help="override a patch parameter")
     parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
@@ -1187,7 +1314,7 @@ def main() -> int:
     parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
     parser.add_argument(
         "--startup-gate-timeout", type=int,
-        help="seconds to hold game initialization for startup patches (default: 15)",
+        help="seconds to hold target initialization for startup patches (default: 15)",
     )
     args = parser.parse_args()
 
@@ -1202,6 +1329,8 @@ def main() -> int:
         if "=" not in item:
             fail(f"invalid --set {item!r}; expected PATCH.PARAM=VALUE")
         name, value = item.split("=", 1)
+        if not name or not value:
+            fail(f"invalid --set {item!r}; expected PATCH.PARAM=VALUE")
         overrides[name] = value
 
     patch_dir = args.patch_dir.expanduser() if args.patch_dir else Path(general.get("patch_dir", "patches")).expanduser()
@@ -1214,12 +1343,14 @@ def main() -> int:
         print(f"Validated {len(patches)} patch file(s). No process launched or attached.")
         return 0
 
-    all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = []
-    for patch in patches:
-        for target in patch.document["targets"]:
-            all_targets.append((patch, target))
+    all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = [
+        (patch, target)
+        for patch in patches
+        for target in patch.document["targets"]
+    ]
     pending: dict[tuple[str, str], tuple[LoadedPatch, dict[str, Any]]] = {
-        (patch.patch_id, target["id"]): (patch, target) for patch, target in all_targets
+        (patch.patch_id, target["id"]): (patch, target)
+        for patch, target in all_targets
     }
 
     timeout = args.timeout if args.timeout is not None else int(general.get("timeout", WAIT_TIMEOUT))
@@ -1236,25 +1367,35 @@ def main() -> int:
 
     startup_hook = ensure_startup_hook()
     native_profiler = ensure_native_profiler()
-    running = find_running_osu_instances()
+    running = find_instrumented_runtime_processes(startup_hook, native_profiler)
     if len(running) > 1:
-        fail("multiple osu! instances are running; close the extras so OSURP can select one unambiguously")
+        fail("multiple OSURP-instrumented CoreCLR processes are running; close extras or use a separate checkout")
+
     app: subprocess.Popen | None = None
+    plan_file: Path | None = None
     if running:
-        launcher_pid = running[0]
-        instrumented, reason = process_has_osurp_environment(launcher_pid, startup_hook, native_profiler)
+        session_pid = running[0]
+        instrumented, reason = process_has_osurp_environment(session_pid, startup_hook, native_profiler)
         if not instrumented:
-            fail(
-                f"osu! is already running (PID {launcher_pid}) but is not OSURP-instrumented: {reason}. "
-                "Close osu! completely and relaunch it through OSURP."
-            )
-        authenticate_sudo()
+            fail(f"existing CoreCLR process (PID {session_pid}) is not ready for OSURP: {reason}")
+        session_id = read_process_environment(session_pid)["OSURP_SESSION_ID"]
         started_ns = 0
-        print(f"[attach] Found OSURP-launched osu! instance: PID {launcher_pid}")
+        print(f"[attach] Found OSURP-instrumented CoreCLR process: PID {session_pid}")
     else:
-        game_dir = args.game_dir.expanduser() if args.game_dir else Path(general.get("game_dir", DEFAULT_GAME_DIR)).expanduser()
-        configured_game = args.game or (Path(general["game"]).expanduser() if general.get("game") else None)
-        appimage = find_appimage(game_dir, configured_game)
+        command = args.launch if args.launch is not None else general.get("command")
+        if command is None:
+            fail("no launch command configured; set [general].command or pass --launch")
+        configured_cwd = args.cwd or (
+            Path(general["working_directory"]).expanduser()
+            if general.get("working_directory") is not None else None
+        )
+        try:
+            argv, working_directory = resolve_launch_command(command, configured_cwd)
+            plan_file = create_prejit_plan_file(patches)
+        except (OSError, ValueError, TypeError) as exc:
+            fail(str(exc))
+
+        session_id = uuid.uuid4().hex
         authenticate_sudo()
         env = os.environ.copy()
         env.update({
@@ -1263,26 +1404,29 @@ def main() -> int:
             "DOTNET_ReadyToRun": "0",
             "OSURP_STARTUP_GATE": "1",
             "OSURP_STARTUP_GATE_TIMEOUT_SECONDS": str(startup_gate_timeout + 15),
+            "OSURP_PREJIT_PLAN": str(plan_file),
+            "OSURP_SESSION_ID": session_id,
             "CORECLR_ENABLE_PROFILING": "1",
             "CORECLR_PROFILER": PROFILER_CLSID,
             "CORECLR_PROFILER_PATH": str(native_profiler),
             "CORECLR_PROFILER_PATH_64": str(native_profiler),
         })
-        hook_paths = [p for p in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if p]
+        hook_paths = [path for path in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if path]
         if str(startup_hook) not in hook_paths:
             hook_paths.append(str(startup_hook))
         env["DOTNET_STARTUP_HOOKS"] = os.pathsep.join(hook_paths)
+
         started_ns = time.time_ns()
-        print(f"[launch] {appimage}")
+        print(f"[launch] {' '.join(shlex.quote(part) for part in argv)}")
+        print(f"[working directory] {working_directory}")
         print(f"[pre-jit] {startup_hook}")
         print(f"[profiler] {native_profiler} ({PROFILER_CLSID})")
-        print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets (including discovery dependencies)")
-        app = subprocess.Popen([str(appimage)], cwd=str(appimage.parent), env=env)
-        launcher_pid = app.pid
-        print(f"[process] AppImage launcher PID {launcher_pid}")
+        print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets")
+        app = subprocess.Popen(argv, cwd=str(working_directory), env=env)
+        print(f"[process] launcher PID {app.pid}")
 
     print("[watch] Each JIT target is discovered and patched independently.")
-    print("[watch] The native profiler enables managed startup hooks in memory; the hook pre-JITs target methods before gameplay.\n")
+    print("[watch] CoreCLR profiling enables perf maps; patch-declared pre-JIT targets are prepared before initialization.\n")
 
     failed = False
     done: set[tuple[str, str]] = set()
@@ -1302,11 +1446,7 @@ def main() -> int:
 
     while pending and time.monotonic() < deadline:
         now = time.monotonic()
-        # Do not patch any JIT method until the native profiler has successfully
-        # re-enabled the managed startup-hook provider for that CoreCLR process.
-        for pid in find_running_osu_instances():
-            if not process_is_related(pid, launcher_pid):
-                continue
+        for pid in find_session_runtime_processes(session_id):
             marker = Path(f"/tmp/osurp-profiler-{pid}.ready")
             if marker.is_file():
                 profiler_ready_pids.add(pid)
@@ -1314,7 +1454,7 @@ def main() -> int:
                 log_path = Path(f"/tmp/osurp-profiler-{pid}.log")
                 log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no profiler log>"
                 print(
-                    f"[error] native profiler did not enable managed startup hooks for PID {pid}; "
+                    f"[error] native CoreCLR profiler did not initialize for PID {pid}; "
                     f"see {log_path}",
                     file=sys.stderr,
                 )
@@ -1331,7 +1471,7 @@ def main() -> int:
         if not pending:
             break
 
-        entries = find_target_entries(launcher_pid, started_ns, targets_for_lookup)
+        entries = find_target_entries(session_id, started_ns, targets_for_lookup)
         resolved_entries.update(entries)
 
         for key, (patch, target) in list(pending.items()):
@@ -1344,9 +1484,6 @@ def main() -> int:
             if pid not in profiler_ready_pids:
                 continue
 
-            # StartupHook writes this marker only after pre-JITting all Argon
-            # methods and entering its startup gate. Applying earlier would
-            # reintroduce the first-object race this bootstrap is intended to fix.
             startup_ready = Path(f"/tmp/osurp-prejit-{pid}.ready")
             if not startup_ready.is_file():
                 gate_wait_started.setdefault(pid, now)
@@ -1354,7 +1491,7 @@ def main() -> int:
                     log_path = Path(f"/tmp/osurp-prejit-{pid}.log")
                     log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no startup-hook log>"
                     print(
-                        f"[error] managed startup hook did not engage its pre-JIT gate for PID {pid}; "
+                        f"[error] managed startup hook did not complete its preparation gate for PID {pid}; "
                         f"see {log_path}",
                         file=sys.stderr,
                     )
@@ -1405,10 +1542,10 @@ def main() -> int:
                 if not gate_diagnostics_printed:
                     print(
                         f"[pre-jit] {startup_gate_timeout}s grace period expired; "
-                        "releasing game startup while continuing target discovery."
+                        "releasing target initialization while continuing target discovery."
                     )
                     diagnose_unresolved_targets(
-                        launcher_pid, started_ns, targets_for_lookup, set(resolved_entries)
+                        session_id, started_ns, targets_for_lookup, set(resolved_entries)
                     )
                     gate_diagnostics_printed = True
 
@@ -1432,7 +1569,7 @@ def main() -> int:
             last_notice = now
 
         if app is not None and app.poll() is not None and not launcher_exit_reported:
-            print(f"[warning] AppImage launcher exited ({app.returncode}); continuing to monitor its game process")
+            print(f"[warning] launch process exited ({app.returncode}); continuing to monitor its runtime process")
             launcher_exit_reported = True
         time.sleep(poll_interval)
 
@@ -1442,8 +1579,6 @@ def main() -> int:
             print(f"  {patch_id}/{target_id}")
         failed = True
 
-    # Ensure every observed startup hook is released, including when no
-    # target was discovered. Missing targets must never hold game startup.
     hook_pids = sorted(
         startup_gate_ready_pids | {entry[0] for entry in resolved_entries.values()}
     )
@@ -1454,21 +1589,15 @@ def main() -> int:
                 continue
             release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
             status = "complete" if not failed and not pending else "partial"
-            release_path.write_text(status + "\\n", encoding="utf-8")
+            release_path.write_text(status + "\n", encoding="utf-8")
             startup_gate_released.add(pid)
             print(f"[pre-jit] startup gate confirmed and released for PID {pid} ({status})")
-        else:
-            print(
-                f"[warning] startup gate was not engaged for PID {pid}; "
-                "first skin components may have been created before the patch. "
-                f"Expected marker: {ready_path}",
-                file=sys.stderr,
-            )
 
+    if plan_file is not None:
+        plan_file.unlink(missing_ok=True)
     if done:
-        print(f"[done] Completed {len(done)} target(s), including discovery-only dependencies.")
+        print(f"[done] Completed {len(done)} target(s).")
     return 1 if failed else 0
-
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--_worker":
