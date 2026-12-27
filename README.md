@@ -49,7 +49,7 @@ slider_body_alpha = 0.50
 CLI overrides take precedence over the config:
 
 ```bash
-py osurp.py --set argon-opacity.circle_alpha=0.8
+py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --set argon-opacity.slider_body_alpha=0.65
 py osurp.py --validate
 ```
