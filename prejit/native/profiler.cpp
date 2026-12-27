@@ -83,6 +83,13 @@ public:
 
     HRESULT STDMETHODCALLTYPE Initialize(IUnknown* profilerInfoUnknown) override
     {
+        // PID values are reusable. Remove markers from any previous process
+        // incarnation before the launcher begins watching for profiler readiness.
+        const std::string logPath = ProcessPath(".log");
+        const std::string readyPath = ProcessPath(".ready");
+        (void)unlink(logPath.c_str());
+        (void)unlink(readyPath.c_str());
+
         if (profilerInfoUnknown == nullptr)
             return E_POINTER;
 
