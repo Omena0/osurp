@@ -1,6 +1,6 @@
 // version: 2
 document.addEventListener('DOMContentLoaded', () => {
-  const STORAGE_KEY = 'pjb-sidebar-state';
+  const STORAGE_KEY = 'osurp-sidebar-state';
   const sitePrefixRaw = (document.documentElement.getAttribute('data-site-prefix') || '').trim();
   const SITE_PREFIX = sitePrefixRaw
     ? ('/' + sitePrefixRaw.replace(/^\/+|\/+$/g, '') + '/')
@@ -281,7 +281,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof fzstd !== 'undefined') return true;
     if (!fzstdPromise) {
       fzstdPromise = new Promise(resolve => {
-        const existing = document.querySelector('script[data-pjb-fzstd]');
+        const existing = document.querySelector('script[data-osurp-fzstd]');
         if (existing) {
           const started = Date.now();
           const iv = setInterval(() => {
@@ -302,7 +302,7 @@ document.addEventListener('DOMContentLoaded', () => {
         script.src = FZSTD_CDN_URL;
         script.async = true;
         script.defer = true;
-        script.setAttribute('data-pjb-fzstd', '1');
+        script.setAttribute('data-osurp-fzstd', '1');
         script.onload = () => resolve(typeof fzstd !== 'undefined');
         script.onerror = () => resolve(false);
         document.head.appendChild(script);
