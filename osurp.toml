@@ -7,6 +7,6 @@ startup_gate_timeout = 15
 
 [patches.argon-opacity]
 enabled = true
-circle_combo_alpha = 0.15
-slider_ball_combo_alpha = 0.15
+circle_alpha = 0.15
+slider_ball_alpha = 0.15
 slider_body_alpha = 0.15
