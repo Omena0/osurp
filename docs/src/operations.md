@@ -1,0 +1,80 @@
+# Operations
+
+An operation is a table in [[operations]]. Each operation belongs to one target and is validated against that target's native method body.
+
+| Kind | Required fields | Effect |
+|---|---|---|
+| replace | pattern, bytes | Replace each matched signature with same-length bytes. |
+| nop | pattern | Replace complete instruction spans with NOPs. Optional length changes the covered size. |
+| write | offset, bytes | Write bytes at a method-relative offset. |
+| float | offset, value | Write a little-endian float32 at a method-relative offset. |
+| fill | offset, length | Fill a method-relative range with one byte. Optional byte defaults to 0x90. |
+| rip-float | pattern, value | Follow a RIP-relative displacement and write a float32 at its destination. |
+| rip-int | pattern, value | Follow a RIP-relative displacement and write an integer at its destination. |
+| detour | pattern, overwrite, asm | Install a 14-byte register-neutral absolute indirect jump to an assembled trampoline. |
+| relative-detour | pattern, overwrite, asm | Install a 5-byte near jump to a trampoline allocated within rel32 reach. |
+| dump | — | Write a snapshot of a method's native code to a temporary file. |
+
+## Matching
+
+Signature-based operations accept:
+
+- matches: exact number of matches required (default 1).
+- pattern: exact bytes and nibble wildcards.
+- already_pattern: alternative signature used by detours to detect an already-installed patch.
+- already_pattern_offset: optional method-relative offset for the already-installed check.
+
+All matched offsets are processed. A mismatch between expected and actual match counts aborts the target patch.
+
+## RIP-relative data
+
+For rip-float and rip-int, the destination is:
+
+    instruction_address + instruction_size + sign_extended_disp32
+
+Fields:
+
+- displacement_offset: byte offset of the signed 32-bit displacement inside the signature (default 4).
+- instruction_size: full instruction length (default 8).
+- width: rip-int width in bytes (1, 2, 4, or 8; default 4).
+- signed: signed integer encoding for rip-int.
+- expect: optional list of permitted existing values. A mismatch aborts unless the data already equals the requested value.
+
+Example:
+
+    [[operations]]
+    id = "change-constant"
+    target = "target-method"
+    kind = "rip-float"
+    pattern = "C5 FA 10 05 ?? ?? ?? ??"
+    displacement_offset = 4
+    instruction_size = 8
+    value = "scale"
+    expect = [1.0, 0.5]
+
+## Raw writes and replacements
+
+write, float, and fill use method-relative offsets and are range-checked against the discovered method size. Optional expect_bytes checks the bytes already present.
+
+replace requires the replacement byte string to have exactly the same length as the pattern.
+
+nop and detours require both ends of the overwritten span to be valid x86-64 instruction boundaries. write and replace are byte-oriented; the author is responsible for preserving instruction validity.
+
+## Detours
+
+The overwrite field is the number of bytes replaced in the target method. It must cover complete instructions, be at least 14 bytes for detour or 5 bytes for relative-detour, be fully covered by the signature, and fit within the method.
+
+The trampoline executes the supplied asm and then branches to the first byte after the overwritten span. The overwritten original instructions are **not** copied or relocated automatically. The assembly must reproduce their required effects or deliberately replace them.
+
+The detour entry sequences do not clobber general-purpose registers:
+
+- detour uses jmp qword ptr [rip+0] followed by an inline 64-bit address.
+- relative-detour uses jmp rel32 to a nearby relay page.
+
+The injected assembly is responsible for register, flag, stack, and ABI correctness. Avoid broad register-save/restore sequences; preserve only the specific state that the patch needs to preserve.
+
+## Transaction model
+
+Before committing a target's writes, OSURP checks signatures and expected data, builds operation writes and trampoline pages, rejects overlapping writes, stops all target threads, makes affected pages writable and non-executable, applies and verifies writes, restores original page protections, and resumes the process.
+
+If an operation fails before code is published, OSURP rolls back written bytes and releases unused trampoline pages. If rollback cannot be completed, it retains potentially referenced trampolines rather than freeing memory that live code might still jump into.
