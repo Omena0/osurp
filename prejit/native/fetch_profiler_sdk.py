@@ -41,12 +41,38 @@ def git_blob_sha1(content: bytes) -> str:
     return hashlib.sha1(header + content).hexdigest()
 
 
+def patch_unix_header(relative_path: str, content: bytes) -> bytes:
+    """Apply the Unix calling-convention compatibility fix to the SDK header."""
+    if relative_path != "unix/profiler_defines.h":
+        return content
+
+    definition = b"#define __cdecl\n"
+    if definition in content:
+        return content
+
+    anchor = b"#define __stdcall\n"
+    if anchor not in content:
+        raise ValueError("Could not find __stdcall in unix/profiler_defines.h")
+
+    return content.replace(anchor, anchor + definition, 1)
+
+
 def main() -> int:
     for relative_path, expected_sha in FILES.items():
         destination = CACHE / relative_path
         if destination.is_file():
             content = destination.read_bytes()
-            if git_blob_sha1(content) == expected_sha:
+
+            # Accept our locally patched Unix header while still validating
+            # its unmodified contents against the pinned upstream Git blob.
+            upstream_content = content
+            if relative_path == "unix/profiler_defines.h":
+                upstream_content = content.replace(b"#define __cdecl\n", b"", 1)
+
+            if git_blob_sha1(upstream_content) == expected_sha:
+                patched = patch_unix_header(relative_path, content)
+                if patched != content:
+                    destination.write_bytes(patched)
                 continue
 
         url = (
@@ -69,6 +95,8 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+
+        content = patch_unix_header(relative_path, content)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content)
