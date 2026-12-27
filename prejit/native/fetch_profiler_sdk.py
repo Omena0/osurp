@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -39,6 +40,42 @@ FILES = {
 def git_blob_sha1(content: bytes) -> str:
     header = f"blob {len(content)}\0".encode("ascii")
     return hashlib.sha1(header + content).hexdigest()
+
+
+def download_pinned_file(url: str, attempts: int = 5) -> bytes:
+    """Download a pinned source file with bounded retry for transient failures."""
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "OSURP-profiler-sdk/1"},
+    )
+    retryable_statuses = {408, 425, 429, 500, 502, 503, 504}
+
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in retryable_statuses or attempt + 1 == attempts:
+                raise
+            delay = min(2 ** attempt, 16)
+            print(
+                f"[profiler-sdk] HTTP {exc.code}; retrying in {delay}s "
+                f"({attempt + 1}/{attempts - 1})",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        except (TimeoutError, OSError, urllib.error.URLError) as exc:
+            if attempt + 1 == attempts:
+                raise
+            delay = min(2 ** attempt, 16)
+            print(
+                f"[profiler-sdk] transient download error ({exc}); retrying in {delay}s "
+                f"({attempt + 1}/{attempts - 1})",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    raise RuntimeError("download retry loop exhausted")
 
 
 def patch_unix_header(relative_path: str, content: bytes) -> bytes:
@@ -81,8 +118,7 @@ def main() -> int:
         )
         print(f"[profiler-sdk] Fetching {relative_path}")
         try:
-            with urllib.request.urlopen(url, timeout=30) as response:
-                content = response.read()
+            content = download_pinned_file(url)
         except (OSError, urllib.error.URLError) as exc:
             print(f"error: failed to download {relative_path}: {exc}", file=sys.stderr)
             return 1
