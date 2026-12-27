@@ -34,7 +34,10 @@ jobs:
           }
           code = osurp.assemble_x64(operation['asm'], parameters)
           assert code, 'assembled trampoline was empty'
-          print(f'assembled {len(code)} bytes')
+          assert code.endswith(bytes.fromhex('c5 fa 11 5d 9c')), (
+              'trampoline must restore the original vmovss store to [rbp-0x64]'
+          )
+          print(f'assembled {len(code)} bytes; original stack-local store verified')
           PY
       - name: Build startup hook
         run: dotnet build prejit/OSURP.PreJit.csproj --configuration Release --output prejit/out --nologo
