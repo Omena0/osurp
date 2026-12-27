@@ -33,6 +33,7 @@ jobs:
           operation = next(op for op in patch['operations'] if op['id'] == 'circle-and-slider-head-alpha')
           signature, _ = osurp.parse_pattern(operation['pattern'])
           assert len(signature) == operation['overwrite'] == 19
+          assert operation['already_pattern'] == 'FF 25 00 00 00 00 ?? ?? ?? ?? ?? ?? ?? ??'
           assert operation['kind'] == 'detour'
           assert 'test r15b, r15b' in operation['asm']
           assert 'slider_head_alpha:f32bits' in operation['asm']
