@@ -1862,7 +1862,7 @@ def append_watch_manifest(path: Path, pid: int, ranges: list[dict[str, Any]]) ->
         record["pid"] = pid
         records.append(json.dumps(record, separators=(",", ":"), allow_nan=False))
     if records:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND)
         try:
             os.write(descriptor, ("\n".join(records) + "\n").encode())
         finally:
