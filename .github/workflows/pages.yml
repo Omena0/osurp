@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  contents: write
   pages: write
   id-token: write
 
@@ -23,3 +24,16 @@ jobs:
           fetch-depth: 0
       - name: Build and Deploy fr-docs Site
         uses: Omena0/fr-docs@main
+
+      - name: Commit generated documentation
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all docs/site
+          if git diff --cached --quiet; then
+            echo "Generated documentation is unchanged."
+          else
+            git commit -m "docs: update generated site"
+            git push
+          fi
