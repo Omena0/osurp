@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -19,6 +20,17 @@ def main() -> int:
     missing = [str(path) for path in (PROFILER, HOOK, PROBE) if not path.is_file()]
     if missing:
         print("error: build inputs are missing:", *missing, sep="\n  ", file=sys.stderr)
+        return 2
+
+    runtime_config = json.loads(PROBE.with_name("ProfilerProbe.runtimeconfig.json").read_text())
+    configured_switch = runtime_config.get("runtimeOptions", {}).get("configProperties", {}).get(
+        "System.StartupHookProvider.IsSupported"
+    )
+    if configured_switch is not False:
+        print(
+            "error: profiler probe must explicitly disable System.StartupHookProvider.IsSupported",
+            file=sys.stderr,
+        )
         return 2
 
     env = os.environ.copy()
