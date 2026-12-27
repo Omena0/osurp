@@ -33,6 +33,7 @@ DEFAULT_PATCH_DIR = BASE_DIR / "patches"
 DEFAULT_CONFIG = BASE_DIR / "osurp.toml"
 POLL_INTERVAL = 0.02
 WAIT_TIMEOUT = 30 * 60
+STARTUP_GATE_TIMEOUT = 15
 PROFILER_CLSID = "{A8D4A26E-4F03-4A98-B1A7-6B63D298EC41}"
 
 # Linux x86_64 ptrace and syscall definitions.
@@ -526,6 +527,50 @@ def find_target_entries(launcher_pid: int, started_ns: int, targets: list[tuple[
     return found
 
 
+def diagnose_unresolved_targets(
+    launcher_pid: int,
+    started_ns: int,
+    targets: list[tuple[str, dict[str, Any]]],
+    resolved_keys: set[str],
+) -> None:
+    """Explain why unresolved methods did not pass perf-map discovery."""
+    entries: list[tuple[int, int, int, str]] = []
+    for path in Path("/tmp").glob("perf-*.map"):
+        match = re.fullmatch(r"perf-(\\d+)\\.map", path.name)
+        if not match:
+            continue
+        try:
+            if path.stat().st_mtime_ns < started_ns:
+                continue
+        except OSError:
+            continue
+        pid = int(match.group(1))
+        if not Path(f"/proc/{pid}").exists() or not process_is_related(pid, launcher_pid):
+            continue
+        entries.extend((pid, address, size, name) for address, size, name in parse_perf_map(path))
+
+    for patch_id, target in targets:
+        key = f"{patch_id}/{target['id']}"
+        if key in resolved_keys:
+            continue
+        minimum = int(target.get("min_size", 1))
+        matching = [entry for entry in entries if target_matches(target, entry[3])]
+        print(f"[diagnostic] {key}: {len(matching)} name match(es), minimum size 0x{minimum:x}")
+        if matching:
+            for pid, address, size, name in matching[:4]:
+                mapped = address_is_mapped(pid, address, size)
+                reason = "eligible" if size >= minimum and mapped else (
+                    f"too-small (0x{size:x})" if size < minimum else "address-not-mapped"
+                )
+                print(f"  [{reason}] PID {pid} 0x{address:x}+0x{size:x}: {name[:220]}")
+        else:
+            for fragment in target.get("method_contains", []):
+                partial = [entry for entry in entries if fragment in entry[3]]
+                print(f"  fragment {fragment!r}: {len(partial)} occurrence(s)")
+                for pid, address, size, name in partial[:2]:
+                    print(f"    PID {pid} 0x{address:x}+0x{size:x}: {name[:220]}")
+
+
 # --------------------------- ptrace backend -------------------------------
 class UserRegsStruct(ctypes.Structure):
     _fields_ = [
@@ -994,6 +1039,10 @@ def main() -> int:
     parser.add_argument("--validate", action="store_true", help="validate patch files without launching or attaching")
     parser.add_argument("--timeout", type=int, help="seconds to wait for JIT targets")
     parser.add_argument("--poll-interval", type=float, help="target discovery interval in seconds")
+    parser.add_argument(
+        "--startup-gate-timeout", type=int,
+        help="seconds to hold game initialization for startup patches (default: 15)",
+    )
     args = parser.parse_args()
 
     config_path = args.config.expanduser().resolve()
@@ -1029,8 +1078,15 @@ def main() -> int:
 
     timeout = args.timeout if args.timeout is not None else int(general.get("timeout", WAIT_TIMEOUT))
     poll_interval = args.poll_interval if args.poll_interval is not None else float(general.get("poll_interval", POLL_INTERVAL))
+    startup_gate_timeout = (
+        args.startup_gate_timeout
+        if args.startup_gate_timeout is not None
+        else int(general.get("startup_gate_timeout", STARTUP_GATE_TIMEOUT))
+    )
     if timeout <= 0 or poll_interval <= 0:
         fail("timeout and poll interval must be positive")
+    if not 1 <= startup_gate_timeout <= 585:
+        fail("startup_gate_timeout must be between 1 and 585 seconds")
 
     startup_hook = ensure_startup_hook()
     native_profiler = ensure_native_profiler()
@@ -1060,6 +1116,7 @@ def main() -> int:
             "DOTNET_TieredCompilation": "0",
             "DOTNET_ReadyToRun": "0",
             "OSURP_STARTUP_GATE": "1",
+            "OSURP_STARTUP_GATE_TIMEOUT_SECONDS": str(startup_gate_timeout + 15),
             "CORECLR_ENABLE_PROFILING": "1",
             "CORECLR_PROFILER": PROFILER_CLSID,
             "CORECLR_PROFILER_PATH": str(native_profiler),
@@ -1092,6 +1149,10 @@ def main() -> int:
     bootstrap_started = time.monotonic()
     profiler_ready_pids: set[int] = set()
     gate_wait_started: dict[int, float] = {}
+    startup_gate_ready_pids: set[int] = set()
+    startup_gate_ready_at: dict[int, float] = {}
+    startup_gate_released: set[int] = set()
+    gate_diagnostics_printed = False
 
     while pending and time.monotonic() < deadline:
         now = time.monotonic()
@@ -1116,6 +1177,11 @@ def main() -> int:
                 failed = True
                 pending.clear()
                 break
+
+            startup_ready_marker = Path(f"/tmp/osurp-prejit-{pid}.ready")
+            if startup_ready_marker.is_file():
+                startup_gate_ready_pids.add(pid)
+                startup_gate_ready_at.setdefault(pid, now)
         if not pending:
             break
 
@@ -1185,6 +1251,31 @@ def main() -> int:
                 del pending[key]
 
         now = time.monotonic()
+        if pending:
+            for pid, ready_at in list(startup_gate_ready_at.items()):
+                if pid in startup_gate_released or now - ready_at < startup_gate_timeout:
+                    continue
+
+                if not gate_diagnostics_printed:
+                    print(
+                        f"[pre-jit] {startup_gate_timeout}s grace period expired; "
+                        "releasing game startup while continuing target discovery."
+                    )
+                    diagnose_unresolved_targets(
+                        launcher_pid, started_ns, targets_for_lookup, set(resolved_entries)
+                    )
+                    gate_diagnostics_printed = True
+
+                release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
+                release_path.write_text(
+                    "partial: OSURP startup gate grace period expired\\n", encoding="utf-8"
+                )
+                startup_gate_released.add(pid)
+                print(
+                    f"[pre-jit] released startup gate for PID {pid}; "
+                    "late targets will still be patched if discovered."
+                )
+
         if os.geteuid() != 0 and now - last_sudo_refresh >= 25:
             refresh_sudo_ticket()
             last_sudo_refresh = now
@@ -1208,13 +1299,18 @@ def main() -> int:
     # Let the startup hook continue only after all discovered patch targets
     # have been handled. This prevents early skin-component creation from
     # racing the runtime patch installation.
-    hook_pids = sorted({entry[0] for entry in resolved_entries.values()})
+    hook_pids = sorted(
+        startup_gate_ready_pids | {entry[0] for entry in resolved_entries.values()}
+    )
     for pid in hook_pids:
         ready_path = Path(f"/tmp/osurp-prejit-{pid}.ready")
         if ready_path.is_file():
+            if pid in startup_gate_released:
+                continue
             release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
             status = "complete" if not failed and not pending else "partial"
             release_path.write_text(status + "\\n", encoding="utf-8")
+            startup_gate_released.add(pid)
             print(f"[pre-jit] startup gate confirmed and released for PID {pid} ({status})")
         else:
             print(
