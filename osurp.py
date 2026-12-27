@@ -782,7 +782,8 @@ def restore_protections(libc, tid: int, syscall_address: int, changed: list[tupl
 
 
 def absolute_jump(address: int) -> bytes:
-    return b"\x48\xb8" + struct.pack("<Q", address) + b"\xff\xe0"  # movabs rax; jmp rax
+    # jmp qword ptr [rip+0]: an absolute indirect jump with no GPR clobber.
+    return b"\xff\x25\x00\x00\x00\x00" + struct.pack("<Q", address)
 
 
 def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
@@ -872,8 +873,11 @@ def build_writes_for_target(
         elif kind == "detour":
             offset = matches[0]
             overwrite = int(op["overwrite"])
-            if overwrite < 12 or overwrite > target_size - offset:
-                raise ValueError(f"operation {op_id}: detour overwrite must be >=12 and inside target method")
+            jump_size = len(absolute_jump(0))
+            if overwrite < jump_size or overwrite > target_size - offset:
+                raise ValueError(
+                    f"operation {op_id}: detour overwrite must be >={jump_size} and inside target method"
+                )
             asm_code = assemble_x64(op["asm"], parameters)
             resume = target_address + offset + overwrite
             trampoline_code = asm_code + absolute_jump(resume)
