@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SDK="$ROOT/sdk-cache/sdk"
 UNIX="$ROOT/sdk-cache/unix"
+COMMON="$ROOT/sdk-cache"
 OUT="$ROOT/out"
 LIB="$OUT/libOSURP.Profiler.so"
 
@@ -24,8 +25,8 @@ echo "[build] Compiling OSURP native CoreCLR profiler with $CXX"
     -std=c++17 -O2 -fPIC -fms-extensions -pthread \
     -DBIT64 -DPAL_STDCPP_COMPAT -DPLATFORM_UNIX -DHOST_64BIT \
     -Wno-pragma-pack -Wno-int-to-pointer-cast \
-    -I"$SDK" -I"$UNIX" \
-    -shared "$ROOT/profiler.cpp" \
+    -I"$SDK" -I"$UNIX" -I"$COMMON" \
+    -shared "$ROOT/profiler.cpp" "$COMMON/guids.cpp" \
     -Wl,--no-undefined \
     -o "$LIB"
 
