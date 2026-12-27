@@ -30,7 +30,7 @@ def main() -> int:
                         "timestamp_ns": time.time_ns(),
                         "access": "watcher_error",
                         "error": str(exc),
-                    }, separators=(",", ":")) + "\\n")
+                    }, separators=(",", ":")) + "\n")
             except OSError:
                 pass
             print(f"[debug watcher error] {exc}", file=sys.stderr)

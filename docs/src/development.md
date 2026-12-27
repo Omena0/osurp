@@ -4,7 +4,9 @@
 
 | Path | Purpose |
 |---|---|
-| osurp.py | Generic CLI, patch validation, process discovery, ptrace backend, operations, trampolines, and transaction logic. |
+| runtime_patcher/ | Reusable patch engine, generic CLI, Linux watcher, and privileged worker entry point. |
+| osurp.py | OSURP-specific CLI entry point and default configuration selection. |
+| osurp_watch.py | Compatibility import for the watcher module. |
 | patches/*.patch | Declarative target-specific patch definitions. |
 | osurp.toml | Local launch/configuration example and patch parameter values. |
 | prejit/StartupHook.cs | Generic reflection-driven managed pre-JIT startup hook. |
@@ -28,9 +30,13 @@ A new target-specific patch should normally require only a new patches/name.patc
 
 ## Validation
 
-Run:
+Run the OSURP-specific CLI:
 
     py osurp.py --validate
+
+Run the generic CLI with a `runtime-patcher.toml` in the current directory:
+
+    py -m runtime_patcher --validate
 
 CI runs generic engine tests covering strict patch-schema validation (including integer bounds, RIP-relative expectation encodings, and expected-byte guards), non-empty pre-JIT plan generation, launch-command resolution, executable mapping checks, x86-64 instruction-boundary validation, assembler relocation rejection, ptrace attach/detach cleanup, queued signal redelivery, remote syscalls, and W^X memory-protection transitions. The suite includes a live child-process integration test for ptrace and remote memory operations. CI also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 

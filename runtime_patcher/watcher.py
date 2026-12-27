@@ -17,7 +17,7 @@ import select
 import struct
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 PERF_TYPE_BREAKPOINT = 5
 HW_BREAKPOINT_R = 1
@@ -89,7 +89,7 @@ def _tids(pid: int) -> set[int]:
 
 def _chunks(start: int, length: int) -> list[tuple[int, int]]:
     """Split a range into the fewest naturally aligned x86 data-breakpoint chunks."""
-    chunks = []
+    chunks: list[tuple[int, int]] = []
     cursor, remaining = start, length
     while remaining:
         size = next(n for n in (8, 4, 2, 1) if n <= remaining and cursor % n == 0)
@@ -137,7 +137,7 @@ def _drain(fd: int, ring: mmap.mmap) -> list[dict[str, int]]:
     tail = struct.unpack_from("<Q", ring, META_DATA_TAIL)[0]
     offset = struct.unpack_from("<Q", ring, META_DATA_OFFSET)[0] or PAGE_SIZE
     size = struct.unpack_from("<Q", ring, META_DATA_SIZE)[0] or len(ring) - offset
-    result = []
+    result: list[dict[str, int]] = []
     while tail < head:
         header = _copy_ring(ring, offset, size, tail, 8)
         record_type, _misc, record_size = struct.unpack("<IHH", header)
@@ -169,13 +169,23 @@ def _decode(raw: bytes, kind: str) -> Any:
     return struct.unpack(fmt, raw[:size])[0]
 
 
-def run_watchers(pid: int, expected_start: int, expected_session: str, manifest: Path, default_output: Path) -> None:
+def run_watchers(
+    pid: int,
+    expected_start: int,
+    expected_session: str,
+    manifest: Path,
+    default_output: Path,
+) -> None:
     if ctypes.sizeof(PerfEventAttr) != 128:
         raise RuntimeError(f"unexpected perf_event_attr size: {ctypes.sizeof(PerfEventAttr)}")
     if _start_time(pid) != expected_start or _session(pid) != expected_session:
         raise PermissionError("target process identity changed before watchpoint setup")
 
-    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    entries: list[dict[str, Any]] = [
+        json.loads(line)
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     manifest.unlink(missing_ok=True)
     entries = [entry for entry in entries if entry["pid"] == pid]
     if not entries:
@@ -195,7 +205,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         return sum(max(0, min(end, address + length) - max(start, address)) for start, end in merged)
 
     def covered_bytes(access: str) -> int:
-        intervals = []
+        intervals: list[tuple[int, int]] = []
         for selected_access, address, length in plan:
             if selected_access != access:
                 continue
@@ -266,7 +276,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
         for access in ("read", "write", "execute")
     }
 
-    outputs: dict[str, Any] = {}
+    outputs: dict[str, TextIO] = {}
     counts = {entry["id"]: 0 for entry in entries}
     for entry in entries:
         output = Path(entry.get("output") or default_output).expanduser()

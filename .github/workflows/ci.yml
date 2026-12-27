@@ -16,7 +16,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Python syntax
-        run: python -m py_compile osurp.py osurp_watch.py
+        run: python -m compileall -q runtime_patcher osurp.py osurp_watch.py
       - name: Validate patch files and configuration
         run: python osurp.py --validate
       - name: Unit tests for the generic patch engine
