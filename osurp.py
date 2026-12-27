@@ -2165,12 +2165,11 @@ def main() -> int:
         operation.get("kind") == "watch"
         for patch in patches for operation in patch.document["operations"]
     )
-    debug_manifest = (
-        Path(f"/tmp/osurp-watch-{os.getpid()}-{uuid.uuid4().hex}.jsonl")
-        if monitor_enabled else None
-    )
-    if debug_manifest is not None:
-        debug_manifest.unlink(missing_ok=True)
+    debug_manifest = None
+    if monitor_enabled:
+        manifest_fd, manifest_name = tempfile.mkstemp(prefix="osurp-watch-", suffix=".jsonl", dir="/tmp")
+        os.close(manifest_fd)
+        debug_manifest = Path(manifest_name)
 
     all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = [
         (patch, target)
@@ -2475,14 +2474,16 @@ def main() -> int:
                     str(watched_pid), str(watched_start), session_id,
                     str(debug_manifest), str(debug_output),
                 ]
-                pid_manifest = Path(f"/tmp/osurp-watch-{os.getpid()}-{watched_pid}.jsonl")
-                pid_manifest.write_text(
-                    "\n".join(
+                manifest_fd, manifest_name = tempfile.mkstemp(
+                    prefix=f"osurp-watch-{os.getpid()}-{watched_pid}-",
+                    suffix=".jsonl", dir="/tmp",
+                )
+                pid_manifest = Path(manifest_name)
+                with os.fdopen(manifest_fd, "w", encoding="utf-8") as stream:
+                    stream.write("\n".join(
                         json.dumps(entry, separators=(",", ":"))
                         for entry in entries if entry["pid"] == watched_pid
-                    ) + "\n",
-                    encoding="utf-8",
-                )
+                    ) + "\n")
                 command[-2] = str(pid_manifest)
                 watcher = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
