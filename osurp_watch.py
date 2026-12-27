@@ -1,13 +1,14 @@
-"""Low-overhead Linux hardware write-watchpoint backend for OSURP.
+"""Linux x86-64 write-watchpoint monitor used by OSURP.
 
-Uses perf_event_open hardware breakpoints rather than ptrace single-stepping.
-Events are per-thread, and newly-created threads are discovered while monitoring.
+The kernel implements these as per-thread hardware debug-register breakpoints.
+A process can use at most four simultaneously; ranges are coalesced before
+allocating slots so adjacent patched bytes do not waste watchpoints.
 """
 
 from __future__ import annotations
 
 import ctypes
-import errno
+import fcntl
 import json
 import mmap
 import os
@@ -30,101 +31,67 @@ PERF_SAMPLE_TIME = 1 << 2
 PERF_SAMPLE_ADDR = 1 << 3
 PERF_SAMPLE_ID = 1 << 6
 PERF_SAMPLE_CPU = 1 << 7
-SAMPLE_TYPE = (
-    PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME
-    | PERF_SAMPLE_ADDR | PERF_SAMPLE_ID | PERF_SAMPLE_CPU
-)
-PERF_ATTR_SIZE = 128
-PERF_EVENT_OPEN_SYSCALL = 298  # Linux x86-64
+SAMPLE_TYPE = PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_ADDR | PERF_SAMPLE_ID | PERF_SAMPLE_CPU
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 META_DATA_HEAD = 1024
 META_DATA_TAIL = 1032
 META_DATA_OFFSET = 1040
 META_DATA_SIZE = 1048
 EVENT_FIELDS = {
     "timestamp_ns", "perf_time_ns", "pid", "tid", "ip", "address",
-    "watch_address", "watch_size", "value_hex", "access", "watch_id",
+    "watch_address", "watch_size", "value_hex", "value", "access", "watch_id",
 }
 
 
 class PerfEventAttr(ctypes.Structure):
     _fields_ = [
-        ("type", ctypes.c_uint32),
-        ("size", ctypes.c_uint32),
-        ("config", ctypes.c_uint64),
-        ("sample_period", ctypes.c_uint64),
-        ("sample_type", ctypes.c_uint64),
-        ("read_format", ctypes.c_uint64),
-        ("flags", ctypes.c_uint64),
-        ("wakeup_events", ctypes.c_uint32),
-        ("bp_type", ctypes.c_uint32),
-        ("config1", ctypes.c_uint64),
-        ("config2", ctypes.c_uint64),
-        ("branch_sample_type", ctypes.c_uint64),
-        ("sample_regs_user", ctypes.c_uint64),
-        ("sample_stack_user", ctypes.c_uint32),
-        ("clockid", ctypes.c_int32),
-        ("sample_regs_intr", ctypes.c_uint64),
-        ("aux_watermark", ctypes.c_uint32),
-        ("sample_max_stack", ctypes.c_uint16),
-        ("reserved2", ctypes.c_uint16),
-        ("aux_sample_size", ctypes.c_uint32),
-        ("reserved3", ctypes.c_uint32),
-        ("sig_data", ctypes.c_uint64),
+        ("type", ctypes.c_uint32), ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64), ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64), ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64), ("wakeup_events", ctypes.c_uint32),
+        ("bp_type", ctypes.c_uint32), ("config1", ctypes.c_uint64),
+        ("config2", ctypes.c_uint64), ("branch_sample_type", ctypes.c_uint64),
+        ("sample_regs_user", ctypes.c_uint64), ("sample_stack_user", ctypes.c_uint32),
+        ("clockid", ctypes.c_int32), ("sample_regs_intr", ctypes.c_uint64),
+        ("aux_watermark", ctypes.c_uint32), ("sample_max_stack", ctypes.c_uint16),
+        ("reserved2", ctypes.c_uint16), ("aux_sample_size", ctypes.c_uint32),
+        ("reserved3", ctypes.c_uint32), ("sig_data", ctypes.c_uint64),
     ]
 
 
-def plan_chunks(address: int, length: int) -> list[tuple[int, int]]:
-    """Cover a byte range with aligned x86 hardware breakpoint lengths."""
-    if type(address) is not int or address < 0:
-        raise ValueError("watch address must be a non-negative integer")
-    if type(length) is not int or length < 1:
-        raise ValueError("watch length must be a positive integer")
-    chunks: list[tuple[int, int]] = []
-    cursor = address
-    remaining = length
-    while remaining:
-        size = next(
-            candidate for candidate in (8, 4, 2, 1)
-            if candidate <= remaining and cursor % candidate == 0
-        )
-        chunks.append((cursor, size))
-        cursor += size
-        remaining -= size
-        if len(chunks) > 4:
-            raise ValueError(
-                f"watch range 0x{address:x}+0x{length:x} needs more than four "
-                "hardware breakpoint slots per thread"
-            )
-    return chunks
+def _start_time(pid: int) -> int:
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    return int(raw[raw.rfind(")") + 2:].split()[19])
 
 
-def _process_start_time(pid: int) -> int:
-    stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-    closing = stat.rfind(")")
-    fields = stat[closing + 2:].split()
-    return int(fields[19])
-
-
-def _process_session(pid: int) -> str:
+def _session(pid: int) -> str:
     raw = Path(f"/proc/{pid}/environ").read_bytes()
+    prefix = b"OSURP_SESSION_ID="
     for item in raw.split(bytes([0])):
-        if item.startswith(b"OSURP_SESSION_ID="):
-            return item.partition(b"=")[2].decode(errors="replace")
+        if item.startswith(prefix):
+            return item[len(prefix):].decode(errors="replace")
     return ""
 
 
-def _list_tids(pid: int) -> set[int]:
+def _tids(pid: int) -> set[int]:
     try:
-        return {
-            int(entry.name)
-            for entry in Path(f"/proc/{pid}/task").iterdir()
-            if entry.name.isdigit()
-        }
+        return {int(p.name) for p in Path(f"/proc/{pid}/task").iterdir() if p.name.isdigit()}
     except OSError:
         return set()
 
 
-def _open_event(tid: int, address: int, length: int) -> int:
+def _chunks(start: int, length: int) -> list[tuple[int, int]]:
+    chunks = []
+    cursor, remaining = start, length
+    while remaining:
+        size = next(n for n in (8, 4, 2, 1) if n <= remaining and cursor % n == 0)
+        chunks.append((cursor, size))
+        cursor += size
+        remaining -= size
+    return chunks
+
+
+def _open_event(tid: int, address: int, length: int) -> tuple[int, mmap.mmap]:
     attr = PerfEventAttr()
     attr.type = PERF_TYPE_BREAKPOINT
     attr.size = ctypes.sizeof(PerfEventAttr)
@@ -137,248 +104,212 @@ def _open_event(tid: int, address: int, length: int) -> int:
     attr.config2 = length
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
-    fd = int(libc.syscall(
-        PERF_EVENT_OPEN_SYSCALL, ctypes.byref(attr), tid, -1, -1, 0
-    ))
+    fd = int(libc.syscall(298, ctypes.byref(attr), tid, -1, -1, 0))
     if fd < 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), f"perf_event_open(TID={tid}, address=0x{address:x}, length={length})")
     try:
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        ring = mmap.mmap(
-            fd, page_size * 9, flags=mmap.MAP_SHARED,
-            prot=mmap.PROT_READ | mmap.PROT_WRITE,
-        )
-        import fcntl
+        ring = mmap.mmap(fd, PAGE_SIZE * 9, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
         fcntl.ioctl(fd, PERF_EVENT_IOC_RESET, 0)
         fcntl.ioctl(fd, PERF_EVENT_IOC_ENABLE, 0)
-        # Keep the mmap alive with the descriptor in the caller.
-        _RINGS[fd] = ring
-        return fd
+        return fd, ring
     except Exception:
         os.close(fd)
         raise
 
 
-_RINGS: dict[int, mmap.mmap] = {}
+def _copy_ring(ring: mmap.mmap, offset: int, size: int, position: int, count: int) -> bytes:
+    start = position % size
+    first = min(count, size - start)
+    return ring[offset + start:offset + start + first] + (ring[offset:offset + count - first] if first < count else b"")
 
 
-def _ring_copy(ring: mmap.mmap, data_offset: int, data_size: int, position: int, size: int) -> bytes:
-    start = position % data_size
-    first = min(size, data_size - start)
-    return ring[data_offset + start:data_offset + start + first] + (
-        ring[data_offset:data_offset + size - first] if first < size else b""
-    )
-
-
-def _drain_ring(fd: int) -> list[dict[str, int]]:
-    ring = _RINGS[fd]
+def _drain(fd: int, ring: mmap.mmap) -> list[dict[str, int]]:
     head = struct.unpack_from("<Q", ring, META_DATA_HEAD)[0]
     tail = struct.unpack_from("<Q", ring, META_DATA_TAIL)[0]
-    data_offset = struct.unpack_from("<Q", ring, META_DATA_OFFSET)[0]
-    data_size = struct.unpack_from("<Q", ring, META_DATA_SIZE)[0]
-    if not data_offset:
-        data_offset = os.sysconf("SC_PAGE_SIZE")
-    if not data_size:
-        data_size = len(ring) - data_offset
-    records: list[dict[str, int]] = []
+    offset = struct.unpack_from("<Q", ring, META_DATA_OFFSET)[0] or PAGE_SIZE
+    size = struct.unpack_from("<Q", ring, META_DATA_SIZE)[0] or len(ring) - offset
+    result = []
     while tail < head:
-        header = _ring_copy(ring, data_offset, data_size, tail, 8)
+        header = _copy_ring(ring, offset, size, tail, 8)
         record_type, _misc, record_size = struct.unpack("<IHH", header)
-        if record_size < 8 or record_size > data_size:
+        if record_size < 8 or record_size > size:
             raise RuntimeError(f"invalid perf ring record size {record_size}")
-        record = _ring_copy(ring, data_offset, data_size, tail, record_size)
+        record = _copy_ring(ring, offset, size, tail, record_size)
         if record_type == PERF_RECORD_SAMPLE:
-            # SAMPLE fields are emitted in sample_type bit order.
-            ip, sample_pid, tid, perf_time, address, _event_id, _cpu, _reserved = struct.unpack_from(
-                "<QIIQQQII", record, 8
-            )
-            records.append({
-                "ip": ip, "pid": sample_pid, "tid": tid,
-                "perf_time_ns": perf_time, "address": address,
-            })
+            ip, pid, tid, perf_time, address, _event_id, _cpu, _reserved = struct.unpack_from("<QIIQQQII", record, 8)
+            result.append({"ip": ip, "pid": pid, "tid": tid, "perf_time_ns": perf_time, "address": address})
         elif record_type == PERF_RECORD_LOST and record_size >= 24:
             _event_id, lost = struct.unpack_from("<QQ", record, 8)
-            records.append({"lost": lost})
+            result.append({"lost": lost})
         tail += record_size
     struct.pack_into("<Q", ring, META_DATA_TAIL, tail)
-    return records
+    return result
 
 
-def _close_event(fd: int) -> None:
-    ring = _RINGS.pop(fd, None)
-    if ring is not None:
-        ring.close()
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+def _decode(raw: bytes, kind: str) -> Any:
+    if kind == "bytes":
+        return raw.hex()
+    formats = {
+        "u8": ("<B", 1), "u16": ("<H", 2), "u32": ("<I", 4), "u64": ("<Q", 8),
+        "i8": ("<b", 1), "i16": ("<h", 2), "i32": ("<i", 4), "i64": ("<q", 8),
+        "f32": ("<f", 4), "f64": ("<d", 8),
+    }
+    fmt, size = formats[kind]
+    if len(raw) < size:
+        return None
+    return struct.unpack(fmt, raw[:size])[0]
 
 
-def _read_value(pid: int, address: int, length: int) -> str:
-    try:
-        fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            return os.pread(fd, length, address).hex()
-        finally:
-            os.close(fd)
-    except OSError:
-        return ""
-
-
-def run_watchers(
-    pid: int,
-    target_address: int,
-    target_size: int,
-    operations: list[dict[str, Any]],
-    expected_start_time: int,
-    expected_session: str,
-) -> None:
-    """Monitor configured write ranges until the target process exits."""
-    if ctypes.sizeof(PerfEventAttr) != PERF_ATTR_SIZE:
-        raise RuntimeError(
-            f"unexpected perf_event_attr size {ctypes.sizeof(PerfEventAttr)}"
-        )
-    if _process_start_time(pid) != expected_start_time or _process_session(pid) != expected_session:
+def run_watchers(pid: int, expected_start: int, expected_session: str, manifest: Path, default_output: Path) -> None:
+    if ctypes.sizeof(PerfEventAttr) != 128:
+        raise RuntimeError(f"unexpected perf_event_attr size: {ctypes.sizeof(PerfEventAttr)}")
+    if _start_time(pid) != expected_start or _session(pid) != expected_session:
         raise PermissionError("target process identity changed before watchpoint setup")
 
-    watch_specs: list[dict[str, Any]] = []
-    total_slots = 0
-    for operation in operations:
-        if operation["offset"] + operation["length"] > target_size:
-            raise ValueError(
-                f"watch operation {operation['id']!r} exceeds its target method"
-            )
-        if "ip_offset" in operation and operation["ip_offset"] + operation["ip_length"] > target_size:
-            raise ValueError(
-                f"watch operation {operation['id']!r} instruction filter exceeds its target method"
-            )
-        absolute = target_address + operation["offset"]
-        chunks = plan_chunks(absolute, operation["length"])
-        total_slots += len(chunks)
-        watch_specs.append({**operation, "chunks": chunks})
-    if total_slots > 4:
-        raise ValueError(
-            f"this target needs {total_slots} hardware watchpoint slots per thread; x86-64 provides four"
+    entries = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
+    entries = [entry for entry in entries if entry["pid"] == pid]
+    if not entries:
+        return
+
+    # Merge overlapping/adjacent watched ranges to conserve the four DR slots.
+    spans = sorted((entry["address"], entry["address"] + entry["length"]) for entry in entries)
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    chunks = [chunk for start, end in merged for chunk in _chunks(start, end - start)]
+    if len(chunks) > 4:
+        raise RuntimeError(
+            f"{len(chunks)} hardware watchpoint slots are required for {len(entries)} modified/watched ranges; "
+            "x86-64 provides only four per thread. Narrow the watched ranges."
         )
 
-    poller = select.poll()
-    events: dict[int, tuple[int, dict[str, Any], int, int]] = {}
     outputs: dict[str, Any] = {}
-    counts = {op["id"]: 0 for op in watch_specs}
+    counts = {entry["id"]: 0 for entry in entries}
+    for entry in entries:
+        output = Path(entry.get("output") or default_output).expanduser()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.touch(exist_ok=True)
+        os.chmod(output, 0o666)
+        key = str(output.resolve())
+        if key not in outputs:
+            outputs[key] = output.open("a", encoding="utf-8", buffering=1)
+
+    events: dict[int, tuple[int, int, int, mmap.mmap]] = {}
+    poller = select.poll()
     active_tids: set[int] = set()
-    page_size = os.sysconf("SC_PAGE_SIZE")
+
+    def emit(entry: dict[str, Any], payload: dict[str, Any]) -> None:
+        selected = {field: payload[field] for field in entry["fields"] if field in payload}
+        output = Path(entry.get("output") or default_output).expanduser()
+        outputs[str(output.resolve())].write(json.dumps(selected, separators=(",", ":"), allow_nan=False) + "\n")
 
     try:
-        for operation in watch_specs:
-            path = Path(operation["output"]).expanduser()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            outputs[operation["id"]] = path.open("a", encoding="utf-8", buffering=1)
-
-        def add_thread(tid: int) -> None:
-            if tid in active_tids:
-                return
-            opened: list[int] = []
-            try:
-                for operation in watch_specs:
-                    for address, length in operation["chunks"]:
-                        fd = _open_event(tid, address, length)
-                        opened.append(fd)
-                        events[fd] = (tid, operation, address, length)
-                        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-                active_tids.add(tid)
-            except Exception:
-                for fd in opened:
-                    events.pop(fd, None)
-                    try:
-                        poller.unregister(fd)
-                    except Exception:
-                        pass
-                    _close_event(fd)
-                raise
-
-        print(
-            f"[watch] PID {pid}: {total_slots} write watchpoint slot(s), "
-            f"{len(watch_specs)} range(s)"
-        )
+        print(f"[debug-watch] PID {pid}: {len(entries)} range(s), {len(chunks)}/4 hardware slots")
         next_scan = 0.0
-        while True:
-            if _process_start_time(pid) != expected_start_time:
-                break
+        while _start_time(pid) == expected_start:
             now = time.monotonic()
             if now >= next_scan:
-                tids = _list_tids(pid)
-                for tid in sorted(tids - active_tids):
-                    add_thread(tid)
-                active_tids.intersection_update(tids)
+                current = _tids(pid)
+                for tid in sorted(current - active_tids):
+                    opened = []
+                    try:
+                        for address, length in chunks:
+                            fd, ring = _open_event(tid, address, length)
+                            opened.append((fd, ring))
+                            events[fd] = (tid, address, length, ring)
+                            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                        active_tids.add(tid)
+                    except Exception:
+                        for fd, ring in opened:
+                            try:
+                                poller.unregister(fd)
+                            except Exception:
+                                pass
+                            events.pop(fd, None)
+                            ring.close()
+                            os.close(fd)
+                        raise
+                for tid in active_tids - current:
+                    for fd, (event_tid, _address, _length, ring) in list(events.items()):
+                        if event_tid == tid:
+                            try:
+                                poller.unregister(fd)
+                            except Exception:
+                                pass
+                            events.pop(fd, None)
+                            ring.close()
+                            os.close(fd)
+                    active_tids.discard(tid)
                 next_scan = now + 0.1
             if not active_tids:
                 break
-
             for fd, flags in poller.poll(100):
                 metadata = events.get(fd)
                 if metadata is None:
                     continue
-                tid, operation, watch_address, watch_size = metadata
+                tid, watch_address, watch_size, ring = metadata
                 if flags & (select.POLLHUP | select.POLLERR):
                     try:
                         poller.unregister(fd)
                     except Exception:
                         pass
                     events.pop(fd, None)
-                    _close_event(fd)
+                    ring.close()
+                    os.close(fd)
                     continue
-                for sample in _drain_ring(fd):
+                for sample in _drain(fd, ring):
                     if "lost" in sample:
-                        event = {
-                            "timestamp_ns": time.time_ns(),
-                            "pid": pid,
-                            "tid": tid,
-                            "access": "lost",
-                            "lost": sample["lost"],
-                            "watch_id": operation["id"],
-                        }
-                        outputs[operation["id"]].write(json.dumps(event, separators=(",", ":")) + "\n")
+                        for entry in entries:
+                            emit(entry, {
+                                "timestamp_ns": time.time_ns(), "pid": pid, "tid": tid,
+                                "ip": "0x0", "address": "0x0", "watch_address": f"0x{watch_address:x}",
+                                "watch_size": watch_size, "value_hex": "", "value": None,
+                                "access": "lost", "watch_id": entry["id"],
+                                "perf_time_ns": 0,
+                            })
                         continue
-                    ip = sample["ip"]
-                    if "ip_offset" in operation:
-                        low = target_address + operation["ip_offset"]
-                        high = low + operation["ip_length"]
-                        if not low <= ip < high:
-                            continue
                     address = sample["address"] or watch_address
-                    fields = {
-                        "timestamp_ns": time.time_ns(),
-                        "perf_time_ns": sample["perf_time_ns"],
-                        "pid": sample["pid"],
-                        "tid": sample["tid"],
-                        "ip": f"0x{ip:x}",
-                        "address": f"0x{address:x}",
-                        "watch_address": f"0x{watch_address:x}",
-                        "watch_size": watch_size,
-                        "value_hex": _read_value(pid, watch_address, watch_size),
-                        "access": "write",
-                        "watch_id": operation["id"],
-                    }
-                    selected = {name: fields[name] for name in operation["fields"]}
-                    outputs[operation["id"]].write(
-                        json.dumps(selected, separators=(",", ":")) + "\n"
-                    )
-                    counts[operation["id"]] += 1
-                    limit = operation["max_events"]
-                    if limit and counts[operation["id"]] >= limit:
-                        # Disable this operation's descriptors; other watches continue.
-                        for event_fd, (_event_tid, event_op, _addr, _length) in list(events.items()):
-                            if event_op["id"] == operation["id"]:
-                                try:
-                                    import fcntl
-                                    fcntl.ioctl(event_fd, PERF_EVENT_IOC_DISABLE, 0)
-                                except OSError:
-                                    pass
-            if all(op["max_events"] and counts[op["id"]] >= op["max_events"] for op in watch_specs):
-                break
+                    for entry in entries:
+                        start = entry["address"]
+                        end = start + entry["length"]
+                        if not start <= address < end or counts[entry["id"]] >= entry["max_events"] > 0:
+                            continue
+                        if "ip_offset" in entry:
+                            low = entry["target_address"] + entry["ip_offset"]
+                            if not low <= sample["ip"] < low + entry["ip_length"]:
+                                continue
+                        read_size = min(entry["length"], 8)
+                        try:
+                            memfd = os.open(f"/proc/{pid}/mem", os.O_RDONLY | os.O_CLOEXEC)
+                            try:
+                                raw = os.pread(memfd, read_size, address)
+                            finally:
+                                os.close(memfd)
+                        except OSError:
+                            raw = b""
+                        payload = {
+                            "timestamp_ns": time.time_ns(),
+                            "perf_time_ns": sample["perf_time_ns"],
+                            "pid": sample["pid"],
+                            "tid": sample["tid"],
+                            "ip": f"0x{sample['ip']:x}",
+                            "address": f"0x{address:x}",
+                            "watch_address": f"0x{watch_address:x}",
+                            "watch_size": watch_size,
+                            "value_hex": raw.hex(),
+                            "value": _decode(raw, entry["value_type"]),
+                            "access": "write",
+                            "watch_id": entry["id"],
+                        }
+                        emit(entry, payload)
+                        counts[entry["id"]] += 1
     finally:
-        for fd in list(events):
-            _close_event(fd)
+        for fd, (_tid, _address, _length, ring) in list(events.items()):
+            ring.close()
+            os.close(fd)
         for stream in outputs.values():
             stream.close()
