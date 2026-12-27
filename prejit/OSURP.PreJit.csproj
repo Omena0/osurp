@@ -7,4 +7,7 @@
     <Nullable>enable</Nullable>
     <UseAppHost>false</UseAppHost>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="native/**/*.cs" />
+  </ItemGroup>
 </Project>
