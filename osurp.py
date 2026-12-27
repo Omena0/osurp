@@ -2533,7 +2533,7 @@ def main() -> int:
                         "error": "could not resolve target process identity",
                     }
                     with debug_output.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(record, separators=(",", ":")) + "\\n")
+                        stream.write(json.dumps(record, separators=(",", ":")) + "\n")
                     print(f"[debug] cannot resolve process identity for PID {watched_pid}", file=sys.stderr)
                     continue
                 _, watched_start, _, _, _, _ = identity
@@ -2566,7 +2566,7 @@ def main() -> int:
                     "stderr_log": str(watcher_log),
                 }
                 with debug_output.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(parent_record, separators=(",", ":")) + "\\n")
+                    stream.write(json.dumps(parent_record, separators=(",", ":")) + "\n")
                     stream.flush()
                 try:
                     with watcher_log.open("a", encoding="utf-8") as error_stream:
@@ -2581,7 +2581,7 @@ def main() -> int:
                             "access": "watcher_spawn_error",
                             "pid": watched_pid,
                             "error": f"{type(exc).__name__}: {exc}",
-                        }, separators=(",", ":")) + "\\n")
+                        }, separators=(",", ":")) + "\n")
                     raise
                 parent_record["watcher_pid"] = watcher.pid
                 with debug_output.open("a", encoding="utf-8") as stream:
@@ -2591,7 +2591,7 @@ def main() -> int:
                         "pid": watched_pid,
                         "watcher_pid": watcher.pid,
                         "manifest_entries": len(pid_entries),
-                    }, separators=(",", ":")) + "\\n")
+                    }, separators=(",", ":")) + "\n")
                 log_paths = sorted({
                     str(Path(entry.get("output") or debug_output))
                     for entry in pid_entries
