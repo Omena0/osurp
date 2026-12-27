@@ -1110,14 +1110,14 @@ class UserRegsStruct(ctypes.Structure):
     ]
 
 
-def get_libc():
+def get_libc() -> ctypes.CDLL:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.ptrace.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
     libc.ptrace.restype = ctypes.c_long
     return libc
 
 
-def ptrace_call(libc, request: int, tid: int, address: int = 0, data: int = 0) -> int:
+def ptrace_call(libc: Any, request: int, tid: int, address: int = 0, data: int = 0) -> int:
     ctypes.set_errno(0)
     result = libc.ptrace(request, tid, ctypes.c_void_p(address), ctypes.c_void_p(data & WORD_MASK))
     error = ctypes.get_errno()
@@ -1126,7 +1126,7 @@ def ptrace_call(libc, request: int, tid: int, address: int = 0, data: int = 0) -
     return int(result) & WORD_MASK
 
 
-def ptrace_pointer(libc, request: int, tid: int, address: int, pointer) -> int:
+def ptrace_pointer(libc: Any, request: int, tid: int, address: int, pointer: Any) -> int:
     ctypes.set_errno(0)
     result = libc.ptrace(request, tid, ctypes.c_void_p(address), pointer)
     error = ctypes.get_errno()
@@ -1153,7 +1153,7 @@ def list_tids(pid: int) -> set[int]:
         return set()
 
 
-def request_process_stop(libc, pid: int, tids: list[int]) -> list[str]:
+def request_process_stop(libc: Any, pid: int, tids: list[int]) -> list[str]:
     """Stop the process, falling back to thread-directed SIGSTOP delivery."""
     try:
         os.kill(pid, signal.SIGSTOP)
@@ -1171,7 +1171,7 @@ def request_process_stop(libc, pid: int, tids: list[int]) -> list[str]:
     return errors
 
 
-def queue_thread_signal(libc, pid: int, tid: int, sig: int) -> None:
+def queue_thread_signal(libc: Any, pid: int, tid: int, sig: int) -> None:
     """Queue a signal for one Linux thread after it has been detached."""
     # SYS_tgkill is stable on the only supported architecture (Linux x86-64).
     ctypes.set_errno(0)
@@ -1242,7 +1242,7 @@ def detach_all(
     return errors
 
 
-def attach_all_threads(libc, pid: int) -> list[int]:
+def attach_all_threads(libc: Any, pid: int) -> list[int]:
     attached: list[int] = []
     attached_set: set[int] = set()
     stable = 0
@@ -1299,11 +1299,11 @@ def attach_all_threads(libc, pid: int) -> list[int]:
         raise
 
 
-def peek_word(libc, tid: int, address: int) -> int:
+def peek_word(libc: Any, tid: int, address: int) -> int:
     return ptrace_call(libc, PTRACE_PEEKDATA, tid, address)
 
 
-def read_remote(libc, tid: int, address: int, length: int) -> bytes:
+def read_remote(libc: Any, tid: int, address: int, length: int) -> bytes:
     if length <= 0:
         return b""
     first = address & ~(WORD_SIZE - 1)
@@ -1315,7 +1315,7 @@ def read_remote(libc, tid: int, address: int, length: int) -> bytes:
     return bytes(data[offset:offset + length])
 
 
-def write_remote(libc, tid: int, address: int, payload: bytes) -> None:
+def write_remote(libc: Any, tid: int, address: int, payload: bytes) -> None:
     first = address & ~(WORD_SIZE - 1)
     last = (address + len(payload) + WORD_SIZE - 1) & ~(WORD_SIZE - 1)
     for cursor in range(first, last, WORD_SIZE):
@@ -1325,7 +1325,7 @@ def write_remote(libc, tid: int, address: int, payload: bytes) -> None:
         ptrace_call(libc, PTRACE_POKEDATA, tid, cursor, int.from_bytes(word, "little"))
 
 
-def find_vdso_syscall(libc, tid: int, pid: int) -> int:
+def find_vdso_syscall(libc: Any, tid: int, pid: int) -> int:
     for start, end, perms, name in process_mappings(pid):
         if name == "[vdso]" and "x" in perms:
             blob = read_remote(libc, tid, start, end - start)
@@ -1335,7 +1335,7 @@ def find_vdso_syscall(libc, tid: int, pid: int) -> int:
     raise RuntimeError("could not locate syscall instruction in target [vdso]")
 
 
-def remote_syscall(libc, tid: int, syscall_address: int, number: int, args: tuple[int, ...]) -> int:
+def remote_syscall(libc: Any, tid: int, syscall_address: int, number: int, args: tuple[int, ...]) -> int:
     original = UserRegsStruct()
     ptrace_pointer(libc, PTRACE_GETREGS, tid, 0, ctypes.byref(original))
     modified = UserRegsStruct.from_buffer_copy(original)
@@ -1400,7 +1400,7 @@ def mprotect_pages(
         changed.append((page, old_prot))
 
 
-def restore_protections(libc, tid: int, syscall_address: int, changed: list[tuple[int, int]]) -> None:
+def restore_protections(libc: Any, tid: int, syscall_address: int, changed: list[tuple[int, int]]) -> None:
     page_size = os.sysconf("SC_PAGE_SIZE")
     errors = []
     for page, old_prot in reversed(changed):
@@ -1482,7 +1482,7 @@ def rip_relative_data_references(code: bytes) -> list[tuple[int, int]]:
     return sorted(references)
 
 
-def allocate_trampoline(libc, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
+def allocate_trampoline(libc: Any, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
     page_size = os.sysconf("SC_PAGE_SIZE")
     if not code or len(code) > page_size:
         raise ValueError(f"trampoline size {len(code)} is outside a single page")

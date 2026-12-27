@@ -1,2 +1,5 @@
-"""Compatibility import for the runtime_patcher watcher."""
-from runtime_patcher.watcher import *  # noqa: F403
+"""Compatibility import for :mod:`runtime_patcher.watcher`."""
+import sys
+from runtime_patcher import watcher as _watcher
+
+sys.modules[__name__] = _watcher

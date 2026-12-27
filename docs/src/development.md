@@ -34,7 +34,7 @@ Run the OSURP-specific CLI:
 
     py osurp.py --validate
 
-Run the generic CLI with a `runtime-patcher.toml` in the current directory:
+Install the package from the repository with `python -m pip install .`. Run the generic CLI with a `runtime-patcher.toml` in the current directory:
 
     py -m runtime_patcher --validate
 

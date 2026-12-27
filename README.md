@@ -118,3 +118,26 @@ Detours use register-neutral jump stubs. The trampoline assembly is responsible 
 - Patches are process-local. Restart the target to restore original code and data.
 
 The [architecture guide](docs/src/architecture.md) describes the profiler, startup gate, ptrace backend, trampolines, and transaction model.
+
+## Generic library and CLI
+
+The reusable implementation lives in the `runtime_patcher` package. Install it
+from a checkout with:
+
+```bash
+python -m pip install .
+```
+
+Use the generic CLI with a `runtime-patcher.toml` in the current directory:
+
+```bash
+runtime-patcher --validate
+runtime-patcher --config ./runtime-patcher.toml
+```
+
+The `osurp` command (or `python osurp.py`) is the OSURP-specific entry point
+and defaults to this repository's `osurp.toml` and `patches/` directory.
+
+Library imports are available from `runtime_patcher`, with lower-level
+operations in `runtime_patcher.engine` and memory monitoring in
+`runtime_patcher.watcher`.
