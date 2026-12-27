@@ -1232,7 +1232,9 @@ def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
         ).stdout
         unresolved = [
             line.strip() for line in relocations.splitlines()
-            if re.match(r"^[0-9a-fA-F]+\\s+R_X86_64_", line.strip())
+            len(line.split()) >= 2
+            and re.fullmatch(r"[0-9a-fA-F]+", line.split()[0])
+            and line.split()[1].startswith("R_X86_64_")
         ]
         if unresolved:
             raise ValueError("assembly contains unresolved relocations: " + "; ".join(unresolved))
