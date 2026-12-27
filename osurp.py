@@ -2496,7 +2496,11 @@ def main() -> int:
                     command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=True,
                 )
-                print(f"[debug] write watcher PID {watcher.pid}; log: {debug_output}")
+                log_paths = sorted({
+                    str(Path(entry.get("output") or debug_output))
+                    for entry in entries if entry["pid"] == watched_pid
+                })
+                print(f"[watch] monitor PID {watcher.pid}; log(s): {', '.join(log_paths)}")
         else:
             print("[debug] no memory ranges were modified or explicitly watched")
         debug_manifest.unlink(missing_ok=True)
