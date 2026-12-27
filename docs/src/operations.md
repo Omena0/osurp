@@ -80,9 +80,9 @@ Before committing a target's writes, OSURP checks signatures and expected data, 
 If an operation fails before code is published, OSURP rolls back written bytes and releases unused trampoline pages. If rollback cannot be completed, it retains potentially referenced trampolines rather than freeing memory that live code might still jump into.
 
 
-## Write watchpoints
+## Read/write watchpoints
 
-A `watch` operation monitors writes to a method-relative memory range without modifying it:
+A `watch` operation monitors reads and writes to a method-relative memory range without modifying it:
 
 ```toml
 [[operations]]
@@ -98,7 +98,7 @@ output = "state-writes.jsonl"
 fields = ["timestamp_ns", "tid", "ip", "address", "value", "value_type", "watch_id"]
 max_events = 1000
 
-# Optional: only log writes performed by instructions inside this method range.
+# Optional: only log accesses performed by instructions inside this method range.
 ip_offset = 0x80
 ip_length = 0x40
 ```
@@ -116,7 +116,7 @@ Fields:
 | max_events | Per-operation event limit; 0 means unlimited. |
 | ip_offset, ip_length | Optional method-relative instruction-pointer filter; specify both. |
 
-Watchpoints observe writes only. Events are delivered after the store; `value` and `value_hex` are memory snapshots read by the logger, not the historical store operand, and another thread may modify the bytes before they are read. `ip` is the sampled RIP at the hardware trap and may point just after the writing instruction; it is not guaranteed to be the store instruction's first byte. The optional IP filter applies to this sampled RIP. `watch_size` is the hardware breakpoint chunk size, not the actual store width. `perf_time_ns` is the kernel event timestamp; `timestamp_ns` is when OSURP formats the log record.
+Watchpoints trigger on both reads and writes. The hardware event does not identify which kind of access triggered it, so `access` is reported as `read_or_write`. Events are delivered at the hardware trap; `value` and `value_hex` are memory snapshots read by the logger, not necessarily the exact value involved in the access, and another thread may modify the bytes before they are read. `ip` is the sampled RIP at the hardware trap and may point just after the accessing instruction; it is not guaranteed to be the instruction's first byte. The optional IP filter applies to this sampled RIP. `watch_size` is the hardware breakpoint chunk size, not the actual access width. `perf_time_ns` is the kernel event timestamp; `timestamp_ns` is when OSURP formats the log record.
 
 The Linux x86-64 backend uses hardware debug-register watchpoints. It has four slots per thread; adjacent/overlapping ranges are coalesced, but configurations requiring more than four slots fail explicitly. The kernel's perf subsystem must permit hardware breakpoint events.
 
