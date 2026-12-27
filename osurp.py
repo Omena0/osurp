@@ -423,8 +423,10 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     "rip-float": {"pattern", "value", "displacement_offset", "instruction_size", "expect"},
                     "rip-int": {"pattern", "value", "displacement_offset", "instruction_size", "width", "signed", "expect"},
                     "replace": {"pattern", "bytes"}, "nop": {"pattern", "length"},
-                    "write": {"offset", "bytes"}, "float": {"offset", "value"},
-                    "fill": {"offset", "length", "byte"}, "dump": {"offset", "length"},
+                    "write": {"offset", "bytes", "expect_bytes"},
+                    "float": {"offset", "value", "expect_bytes"},
+                    "fill": {"offset", "length", "byte", "expect_bytes"},
+                    "dump": {"offset", "length"},
                 }
                 reject_unknown_fields(
                     operation,
@@ -517,6 +519,13 @@ def load_patches(directory: Path, overrides: dict[str, str], config: dict[str, A
                     raise ValueError(f"operation {operation['id']!r}: expect must be an array of finite numbers")
                 if "already_pattern_offset" in operation:
                     require_int(operation["already_pattern_offset"], f"operation {operation['id']!r} already_pattern_offset")
+                if "expect_bytes" in operation:
+                    if not isinstance(operation["expect_bytes"], str):
+                        raise ValueError(f"operation {operation['id']!r}: expect_bytes must be a hex string")
+                    try:
+                        bytes.fromhex(operation["expect_bytes"])
+                    except ValueError as exc:
+                        raise ValueError(f"operation {operation['id']!r}: invalid expect_bytes: {exc}") from exc
                 if kind in {"write", "float", "fill"} or (kind == "dump" and "offset" in operation):
                     require_int(operation["offset"], f"operation {operation['id']!r} offset")
                 if kind == "dump" and "length" in operation:
