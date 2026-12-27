@@ -951,6 +951,9 @@ def build_writes_for_target(
                 if kind in {"detour", "relative-detour"} and op.get("already_pattern"):
                     already_pattern, already_mask = parse_pattern(op["already_pattern"])
                     already_hits = find_pattern(code, already_pattern, already_mask)
+                    if "already_pattern_offset" in op:
+                        expected_offset = int(op["already_pattern_offset"])
+                        already_hits = [hit for hit in already_hits if hit == expected_offset]
                     if len(already_hits) == 1:
                         print(f"[already] operation {op_id}: detour is already installed")
                         continue
