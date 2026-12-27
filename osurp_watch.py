@@ -40,7 +40,7 @@ META_DATA_OFFSET = 1040
 META_DATA_SIZE = 1048
 EVENT_FIELDS = {
     "timestamp_ns", "perf_time_ns", "pid", "tid", "ip", "address",
-    "watch_address", "watch_size", "value_hex", "value", "access", "watch_id",
+    "watch_address", "watch_size", "value_hex", "value", "value_type", "access", "watch_id",
 }
 
 
@@ -274,6 +274,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                                 "timestamp_ns": time.time_ns(), "pid": pid, "tid": tid,
                                 "ip": "0x0", "address": "0x0", "watch_address": f"0x{watch_address:x}",
                                 "watch_size": watch_size, "value_hex": "", "value": None,
+                                "value_type": entry["value_type"],
                                 "access": "lost", "watch_id": entry["id"],
                                 "perf_time_ns": 0,
                             })
@@ -335,6 +336,7 @@ def run_watchers(pid: int, expected_start: int, expected_session: str, manifest:
                             "watch_size": watch_size,
                             "value_hex": raw.hex(),
                             "value": value,
+                            "value_type": entry["value_type"],
                             "access": "write",
                             "watch_id": entry["id"],
                         }
