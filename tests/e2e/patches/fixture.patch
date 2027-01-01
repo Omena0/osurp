@@ -1,0 +1,137 @@
+[patch]
+id = "fixture"
+version = "1.0.0"
+format = 1
+
+[parameters.bias]
+type = "float"
+default = 10.0
+
+[parameters.first]
+type = "float"
+default = 0.5
+
+[parameters.answer]
+type = "int"
+default = 42
+
+[[variants]]
+id = "v2"
+assembly = "OsurpFixture"
+versions = ["2.*"]
+
+[[variants]]
+id = "v1"
+assembly = "OsurpFixture"
+versions = ["1.*"]
+
+[[targets]]
+id = "detoured"
+method_contains = ["OsurpFixture.Methods", "Detoured"]
+prejit = [{ assembly = "OsurpFixture", type = "OsurpFixture.Methods", method = "Detoured" }]
+
+[[targets]]
+id = "constants"
+method_contains = ["OsurpFixture.Methods", "Constants"]
+prejit = [{ assembly = "OsurpFixture", type = "OsurpFixture.Methods", method = "Constants" }]
+
+[[targets]]
+id = "padded"
+method_contains = ["OsurpFixture.Methods", "Padded"]
+prejit = [{ assembly = "OsurpFixture", type = "OsurpFixture.Methods", method = "Padded" }]
+
+# Neither the method nor its pre-JIT entry exists in version 2.
+[[targets]]
+id = "removed-in-v2"
+variant = "v1"
+method_contains = ["OsurpFixture.Methods", "OldName"]
+prejit = [{ assembly = "OsurpFixture", type = "OsurpFixture.Methods", method = "OldName" }]
+
+[[targets]]
+id = "return-int"
+source = "il"
+assembly = "OsurpFixture"
+type = "OsurpFixture.Methods"
+method = "ReturnInt"
+
+[[targets]]
+id = "return-bool"
+source = "il"
+assembly = "OsurpFixture"
+type = "OsurpFixture.Methods+Nested"
+method = "ReturnBool"
+parameter_count = 0
+
+[[targets]]
+id = "il-constant"
+source = "il"
+assembly = "OsurpFixture"
+type = "OsurpFixture.Methods"
+method = "IlConstant"
+
+# vmulss xmm0, xmm0, [rip+disp32] is replayed at a new address, followed by an
+# addition. Three bytes remain after the 5-byte jump and become NOPs.
+[[operations]]
+id = "add-bias"
+target = "detoured"
+kind = "relative-detour"
+pattern = "C5 FA 59 05 ?? ?? ?? ??"
+overwrite = 8
+replay = "before"
+asm = """
+vaddss xmm0, xmm0, DWORD PTR [rip + .Lbias]
+jmp .Ldone
+.align 4
+.Lbias:
+.long ${bias:f32bits}
+.Ldone:
+"""
+
+[[operations]]
+id = "change-first"
+target = "constants"
+kind = "rip-float"
+pattern = "C5 FA 10 05 ?? ?? ?? ??"
+value = "first"
+expect = [0.92]
+select = "expect"
+
+[[operations]]
+id = "remove-xor"
+target = "padded"
+kind = "nop"
+pattern = "44 33 22 11"
+variant = "v1"
+
+[[operations]]
+id = "remove-xor-v2"
+target = "padded"
+kind = "nop"
+pattern = "35 44 33 22 11"
+variant = "v2"
+
+[[operations]]
+id = "answer"
+target = "return-int"
+kind = "il-return"
+value = "answer"
+
+[[operations]]
+id = "true"
+target = "return-bool"
+kind = "il-return"
+value = true
+
+[[operations]]
+id = "scale"
+target = "il-constant"
+kind = "il-constant"
+type = "f32"
+expect = 1.5
+value = 3.0
+
+[[operations]]
+id = "old-method"
+target = "removed-in-v2"
+kind = "nop"
+pattern = "90"

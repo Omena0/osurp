@@ -8,6 +8,8 @@ No target application files are modified.
 from __future__ import annotations
 
 import argparse
+import array
+import contextlib
 import ctypes
 import errno
 import functools
@@ -24,14 +26,23 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Callable, Iterator, NoReturn
 
-VERSION = "0.4.0"
+from .journal import AppliedTarget, AppliedWrite, Journal, journal_lock, load_journal, save_journal
+from .managed import (
+    IL_KINDS, compile_il_operation, item_is_active, render_il_plan, require_text, validate_variants,
+    write_il_plan,
+)
+from .perfmap import PerfMapCache, parse_perf_lines
+from .replay import disassemble, plan_replay, relocate
+
+VERSION = "0.5.0"
 PACKAGE_DIR = Path(__file__).resolve().parent
 BASE_DIR = PACKAGE_DIR.parent
 DEFAULT_PATCH_DIR = BASE_DIR / "patches"
@@ -222,6 +233,31 @@ class LoadedPatch:
         return self.document["patch"]["id"]
 
 
+def validate_il_target(
+    target: dict[str, Any], operations: list[dict[str, Any]], variant_assemblies: dict[str, str],
+) -> None:
+    """Validate a method which the CoreCLR profiler rewrites before it is compiled."""
+    label = f"target {target['id']!r}"
+    reject_unknown_fields(
+        target, {"id", "source", "assembly", "type", "method", "parameter_count", "variant"}, label)
+    for key in ("assembly", "type", "method"):
+        require_text(target.get(key), f"{label} {key}")
+    if "parameter_count" in target:
+        require_int(target["parameter_count"], f"{label} parameter_count", minimum=0)
+    own_operations = [operation for operation in operations if operation.get("target") == target["id"]]
+    if not own_operations:
+        raise ValueError(f"{label} has no operations")
+    if len(own_operations) > 1 and any(
+        operation.get("kind") == "il-return" and "variant" not in operation for operation in own_operations
+    ):
+        raise ValueError(f"{label}: il-return replaces the whole method and cannot be combined")
+    for item in (target, *own_operations):
+        references = item.get("variant", [])
+        for name in references if isinstance(references, list) else [references]:
+            if variant_assemblies[name] != target["assembly"]:
+                raise ValueError(f"{label}: variant {name!r} must describe assembly {target['assembly']!r}")
+
+
 def load_config(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -270,7 +306,7 @@ def load_patches(
             raw_document = path.read_bytes()
             document = tomllib.loads(raw_document.decode("utf-8"))
             content_sha256 = hashlib.sha256(raw_document).hexdigest()
-            reject_unknown_fields(document, {"patch", "parameters", "targets", "operations"}, "patch document")
+            reject_unknown_fields(document, {"patch", "parameters", "variants", "targets", "operations"}, "patch document")
             meta = document.get("patch")
             if not isinstance(meta, dict) or not isinstance(meta.get("id"), str) or not meta["id"]:
                 raise ValueError("[patch].id must be a non-empty string")
@@ -311,9 +347,17 @@ def load_patches(
             if not all(isinstance(operation, dict) for operation in operations):
                 raise ValueError("each [[operations]] entry must be a table")
             operation_targets = {operation.get("target") for operation in operations}
+            validate_variants(document)
+            il_targets = {target["id"] for target in targets if target.get("source") == "il"}
+            variant_assemblies = {
+                variant["id"]: variant["assembly"] for variant in document.get("variants", [])
+            }
             for target in targets:
+                if target["id"] in il_targets:
+                    validate_il_target(target, operations, variant_assemblies)
+                    continue
                 if target.get("source", "perf-map") != "perf-map":
-                    raise ValueError(f"target {target['id']!r}: this build supports source='perf-map' only")
+                    raise ValueError(f"target {target['id']!r}: source must be 'perf-map' or 'il'")
                 selectors = [
                     key for key in ("method", "method_contains", "method_regex")
                     if key in target
@@ -353,13 +397,15 @@ def load_patches(
                 reject_unknown_fields(
                     target,
                     {"id", "source", "method", "method_contains", "method_regex", "selection",
-                     "requires", "min_size", "discovery_only", "prejit"},
+                     "requires", "min_size", "discovery_only", "prejit", "variant"},
                     f"target {target['id']!r}",
                 )
                 minimum_size = require_int(target.get("min_size", 1), f"target {target['id']!r} min_size", minimum=1)
                 if "discovery_only" in target and not isinstance(target["discovery_only"], bool):
                     raise ValueError(f"target {target['id']!r}: discovery_only must be boolean")
                 missing_dependencies = set(dependencies) - target_ids
+                if il_targets.intersection(dependencies):
+                    raise ValueError(f"target {target['id']!r}: IL targets cannot be dependencies")
                 if missing_dependencies:
                     raise ValueError(f"target {target['id']!r} has unknown dependencies: {sorted(missing_dependencies)}")
                 if target.get("discovery_only") and target["id"] in operation_targets:
@@ -417,7 +463,7 @@ def load_patches(
             supported_operations = {
                 "detour", "relative-detour", "rip-float", "rip-int",
                 "replace", "nop", "write", "float", "fill", "dump", "watch",
-            }
+            } | IL_KINDS
             required_fields = {
                 "detour": ("pattern", "overwrite", "asm"),
                 "relative-detour": ("pattern", "overwrite", "asm"),
@@ -430,6 +476,9 @@ def load_patches(
                 "fill": ("offset", "length"),
                 "dump": (),
                 "watch": ("offset", "length"),
+                "il-return": (),
+                "il-constant": ("type", "expect", "value"),
+                "il-replace": ("pattern", "bytes"),
             }
             operation_ids = [operation.get("id") for operation in operations]
             if any(not isinstance(operation_id, str) or not operation_id for operation_id in operation_ids):
@@ -449,10 +498,12 @@ def load_patches(
                         f"operation {operation.get('id')!r}: missing required field(s): {', '.join(missing)}"
                     )
                 operation_fields = {
-                    "detour": {"pattern", "overwrite", "asm"},
-                    "relative-detour": {"pattern", "overwrite", "asm"},
-                    "rip-float": {"pattern", "value", "displacement_offset", "instruction_size", "expect"},
-                    "rip-int": {"pattern", "value", "displacement_offset", "instruction_size", "width", "signed", "expect"},
+                    "detour": {"pattern", "overwrite", "asm", "replay"},
+                    "relative-detour": {"pattern", "overwrite", "asm", "replay"},
+                    "rip-float": {"pattern", "value", "displacement_offset", "instruction_size", "expect", "select"},
+                    "rip-int": {"pattern", "value", "displacement_offset", "instruction_size", "width", "signed", "expect", "select"},
+                    "il-return": {"value"}, "il-constant": {"type", "expect", "value"},
+                    "il-replace": {"pattern", "bytes"},
                     "replace": {"pattern", "bytes"}, "nop": {"pattern", "length"},
                     "write": {"offset", "bytes", "expect_bytes"},
                     "float": {"offset", "value", "expect_bytes"},
@@ -462,9 +513,13 @@ def load_patches(
                 }
                 reject_unknown_fields(
                     operation,
-                    {"id", "target", "kind", "matches", "already_pattern", "already_pattern_offset"} | operation_fields[kind],
+                    {"id", "target", "kind", "variant", "matches", "already_pattern", "already_pattern_offset"} | operation_fields[kind],
                     f"operation {operation.get('id')!r}",
                 )
+                if (kind in IL_KINDS) != (operation["target"] in il_targets):
+                    raise ValueError(
+                        f"operation {operation['id']!r}: IL operations require a source='il' target, and only those"
+                    )
                 matches = require_int(operation.get("matches", 1), f"operation {operation['id']!r} matches", minimum=1)
                 if matches < 1:
                     raise ValueError(f"operation {operation.get('id')!r}: matches must be positive")
@@ -555,7 +610,12 @@ def load_patches(
                         raise ValueError(
                             f"operation {operation['id']!r}: signature must cover the entire overwritten span"
                         )
+                    if operation.get("replay", "none") not in {"none", "before", "after"}:
+                        raise ValueError(f"operation {operation['id']!r}: replay must be 'none', 'before', or 'after'")
                     assemble_x64(operation["asm"], default_parameters)
+
+                elif kind in IL_KINDS:
+                    compile_il_operation(operation, default_parameters, parse_pattern, parse_hex_template)
 
                 elif kind == "replace":
                     replacement = parse_hex_template(operation["bytes"], default_parameters)
@@ -612,7 +672,12 @@ def load_patches(
                             raise ValueError(f"operation {operation['id']!r}: signed must be a boolean")
                         parsed_integer.to_bytes(width, "little", signed=signed)
 
-                if "expect" in operation:
+                if "select" in operation:
+                    if operation["select"] != "expect":
+                        raise ValueError(f"operation {operation['id']!r}: select must be 'expect'")
+                    if not operation.get("expect"):
+                        raise ValueError(f"operation {operation['id']!r}: select = 'expect' needs expect values")
+                if "expect" in operation and kind not in IL_KINDS:
                     expectations = operation["expect"]
                     if not isinstance(expectations, list):
                         raise ValueError(f"operation {operation['id']!r}: expect must be an array")
@@ -734,7 +799,14 @@ def create_prejit_plan_file(patches: list[LoadedPatch]) -> Path:
     entries: list[dict[str, Any]] = []
     seen: set[str] = set()
     for patch in patches:
+        variants = {variant["id"]: variant for variant in patch.document.get("variants", [])}
         for target in patch.document.get("targets", []):
+            references = target.get("variant", [])
+            conditions = [
+                {key: variants[name].get(key, [] if key != "assembly" else None)
+                 for key in ("assembly", "versions", "mvids")}
+                for name in (references if isinstance(references, list) else [references])
+            ]
             for spec in target.get("prejit", []):
                 entry = {
                     "assembly": spec["assembly"],
@@ -743,6 +815,8 @@ def create_prejit_plan_file(patches: list[LoadedPatch]) -> Path:
                     "kind": spec.get("kind", "method"),
                     "parameter_types": spec.get("parameter_types"),
                 }
+                if conditions:
+                    entry["variants"] = conditions
                 identity = json.dumps(entry, sort_keys=True, separators=(",", ":"))
                 if identity not in seen:
                     seen.add(identity)
@@ -756,6 +830,12 @@ def create_prejit_plan_file(patches: list[LoadedPatch]) -> Path:
         Path(filename).unlink(missing_ok=True)
         raise
     return Path(filename)
+
+
+def create_il_plan_file(patches: list[LoadedPatch], dry_run: bool = False) -> Path | None:
+    """Materialize IL patches for the profiler, or return None when there are none."""
+    text = render_il_plan(patches, dry_run, parse_pattern, parse_hex_template)
+    return write_il_plan(text) if text not in {"", "D\n"} else None
 
 
 def ensure_startup_hook() -> Path:
@@ -935,21 +1015,10 @@ def refresh_sudo_ticket() -> None:
 
 
 def parse_perf_map(path: Path) -> list[tuple[int, int, str]]:
-    result: list[tuple[int, int, str]] = []
     try:
-        lines = path.read_text(errors="replace").splitlines()
+        return parse_perf_lines(path.read_text(errors="replace"))
     except OSError:
-        return result
-    for line in lines:
-        fields = line.split(maxsplit=2)
-        if len(fields) != 3:
-            continue
-        try:
-            address, size = int(fields[0], 16), int(fields[1], 16)
-        except ValueError:
-            continue
-        result.append((address, size, fields[2]))
-    return result
+        return []
 
 
 def process_stat_fields(pid: int) -> list[str]:
@@ -1016,8 +1085,17 @@ def find_target_entries(
     started_ns: int,
     targets: list[tuple[str, dict[str, Any]]],
     process_id: int | None = None,
+    cache: PerfMapCache | None = None,
 ) -> dict[str, tuple[int, int, int, int, Path, str]]:
-    """Find targets and bind each address to the process identity observed at discovery."""
+    """Find targets and bind each address to the process identity observed at discovery.
+
+    Pass the same cache to repeated calls so that only new perf-map lines are read.
+    """
+    cache = cache or PerfMapCache()
+    matchers: dict[str, Callable[[str], bool]] = {
+        f"{patch_id}/{target['id']}": functools.partial(target_matches, target)
+        for patch_id, target in targets
+    }
     found: dict[str, tuple[int, int, int, int, Path, str]] = {}
     map_paths = (
         [Path(f"/tmp/perf-{process_id}.map")]
@@ -1042,11 +1120,13 @@ def find_target_entries(
             discovered_start_time = process_start_time(pid)
         except (OSError, ValueError, RuntimeError):
             continue
-        entries = parse_perf_map(path)
+        try:
+            candidates_by_key = cache.update(path, discovered_start_time, matchers)
+        except OSError:
+            continue
         for patch_id, target in targets:
-            target_id = target["id"]
-            key = f"{patch_id}/{target_id}"
-            matches = [entry for entry in entries if target_matches(target, entry[2])]
+            key = f"{patch_id}/{target['id']}"
+            matches = candidates_by_key[key]
             matches = [
                 entry for entry in matches
                 if entry[1] >= int(target.get("min_size", 1))
@@ -1461,11 +1541,14 @@ def relative_jump(source: int, destination: int) -> bytes:
     return b"\xe9" + struct.pack("<i", displacement)
 
 
-def assemble_x64(source: str, parameters: dict[str, Any]) -> bytes:
+def assemble_x64(source: str, parameters: dict[str, Any], prefix: bytes = b"") -> bytes:
     if any(shutil.which(tool) is None for tool in ("as", "objcopy", "objdump")):
         raise RuntimeError("GNU binutils (as, objcopy, and objdump) are required for .patch asm blocks")
     rendered = render_template(source, parameters)
-    wrapper = ".intel_syntax noprefix\n.text\n.global osurp_patch_entry\nosurp_patch_entry:\n" + rendered + "\n"
+    wrapper = ".intel_syntax noprefix\n.text\n.global osurp_patch_entry\nosurp_patch_entry:\n"
+    if prefix:
+        wrapper += ".byte " + ", ".join(f"0x{byte:02x}" for byte in prefix) + "\n"
+    wrapper += rendered + "\n"
     with tempfile.TemporaryDirectory(prefix="osurp-asm-") as temp_dir:
         source_path = Path(temp_dir) / "patch.s"
         object_path = Path(temp_dir) / "patch.o"
@@ -1516,13 +1599,17 @@ def rip_relative_data_references(code: bytes) -> list[tuple[int, int]]:
     return sorted(references)
 
 
-def allocate_trampoline(libc: Any, tid: int, syscall_address: int, pid: int, code: bytes) -> tuple[int, int]:
+def allocate_trampoline(
+    libc: Any, tid: int, syscall_address: int, build_code: Callable[[int], bytes],
+) -> tuple[int, int]:
+    """Allocate a page anywhere and fill it with the code built for its address."""
     page_size = os.sysconf("SC_PAGE_SIZE")
-    if not code or len(code) > page_size:
-        raise ValueError(f"trampoline size {len(code)} is outside a single page")
     address = remote_syscall(libc, tid, syscall_address, SYS_MMAP,
                              (0, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, WORD_MASK, 0))
     try:
+        code = build_code(address)
+        if not code or len(code) > page_size:
+            raise ValueError(f"trampoline size {len(code)} is outside a single page")
         write_remote(libc, tid, address, code)
         remote_syscall(libc, tid, syscall_address, SYS_MPROTECT, (address, page_size, PROT_READ | PROT_EXEC))
         if read_remote(libc, tid, address, len(code)) != code:
@@ -1537,7 +1624,7 @@ def allocate_trampoline(libc: Any, tid: int, syscall_address: int, pid: int, cod
 
 
 def allocate_relative_trampoline(
-    libc: Any, tid: int, syscall_address: int, pid: int, code_prefix: bytes,
+    libc: Any, tid: int, syscall_address: int, pid: int, build_code: Callable[[int], bytes],
     patch_site: int, resume_address: int,
 ) -> tuple[int, int]:
     """Allocate a relay within rel32 range and append its branch back to the JIT body.
@@ -1606,6 +1693,7 @@ def allocate_relative_trampoline(
             continue
 
         try:
+            code_prefix = build_code(address)
             code = code_prefix + relative_jump(address + len(code_prefix), resume_address)
             if len(code) > page_size:
                 raise RuntimeError("relative trampoline exceeds its allocated page")
@@ -1692,14 +1780,54 @@ def require_instruction_span(code: bytes, offset: int, length: int, label: str) 
         )
 
 
+def rip_values(op: dict[str, Any], parameters: dict[str, Any]) -> tuple[bytes, list[bytes] | None]:
+    """Encode a RIP-relative operation's new value and its permitted old values."""
+    value_ref = op["value"]
+    is_parameter = isinstance(value_ref, str) and value_ref in parameters
+    expected = op.get("expect")
+    if op["kind"] == "rip-float":
+        try:
+            data = struct.pack("<f", float(parameters[value_ref] if is_parameter else value_ref))
+        except (OverflowError, struct.error) as exc:
+            raise ValueError(f"operation {op['id']}: value is outside float32 range") from exc
+        return data, None if expected is None else [struct.pack("<f", float(item)) for item in expected]
+
+    def encode(item: Any) -> bytes:
+        number = int(item, 0) if isinstance(item, str) else int(item)
+        return number.to_bytes(int(op.get("width", 4)), "little", signed=bool(op.get("signed", False)))
+
+    data = encode(parameters[value_ref] if is_parameter else value_ref)
+    return data, None if expected is None else [encode(item) for item in expected]
+
+
+def rip_destination(op: dict[str, Any], code: bytes, target_address: int, offset: int) -> int:
+    field = offset + int(op.get("displacement_offset", 4))
+    displacement = int.from_bytes(code[field:field + 4], "little", signed=True)
+    return target_address + offset + int(op.get("instruction_size", 8)) + displacement
+
+
 def build_writes_for_target(
     pid: int, tid: int, syscall_address: int, target_address: int, target_size: int,
     target_ops: list[dict[str, Any]], parameters: dict[str, Any],
     allocations: list[tuple[int, int]], watch_ranges: list[dict[str, Any]],
-    debug_enabled: bool = False,
+    debug_enabled: bool = False, *, overlay: dict[int, int] | None = None,
+    dry_run: bool = False, emit_dumps: bool = True,
 ) -> list[PlannedWrite]:
+    """Plan a target's writes against its unpatched code.
+
+    `overlay` maps addresses changed by an earlier version of this target to
+    their original bytes, so signatures keep matching when values are updated.
+    A dry run plans everything but leaves the target process untouched.
+    """
     libc = get_libc()
-    code = read_remote(libc, tid, target_address, target_size)
+
+    def read_original(address: int, length: int) -> bytes:
+        data = bytearray(read_remote(libc, tid, address, length))
+        for index in range(length):
+            data[index] = (overlay or {}).get(address + index, data[index])
+        return bytes(data)
+
+    code = read_original(target_address, target_size)
     writes: list[PlannedWrite] = []
 
     for op in target_ops:
@@ -1712,6 +1840,15 @@ def build_writes_for_target(
             pattern, mask = parse_pattern(op["pattern"])
             matches = find_pattern(code, pattern, mask)
             expected_count = int(op.get("matches", 1))
+            if op.get("select") == "expect":
+                data, allowed = rip_values(op, parameters)
+                current = {
+                    offset: read_original(rip_destination(op, code, target_address, offset), len(data))
+                    for offset in matches
+                }
+                selected = [offset for offset in matches if current[offset] in (allowed or [])]
+                # Without a journal, an already patched value is the only trace left.
+                matches = selected or [offset for offset in matches if current[offset] == data]
             if len(matches) != expected_count:
                 if kind in {"detour", "relative-detour"} and op.get("already_pattern"):
                     already_pattern, already_mask = parse_pattern(op["already_pattern"])
@@ -1720,7 +1857,10 @@ def build_writes_for_target(
                         expected_offset = int(op["already_pattern_offset"])
                         already_hits = [hit for hit in already_hits if hit == expected_offset]
                     if len(already_hits) == expected_count:
-                        print(f"[already] operation {op_id}: detour is already installed")
+                        print(
+                            f"[already] operation {op_id}: detour is already installed, but no record of it "
+                            "exists; parameter changes need a restart of the target"
+                        )
                         continue
                 raise RuntimeError(
                     f"operation {op_id}: expected {expected_count} signature match(es), found {len(matches)}"
@@ -1756,6 +1896,8 @@ def build_writes_for_target(
             continue
 
         if kind == "dump":
+            if not emit_dumps:
+                continue
             offset = int(op.get("offset", 0))
             length = int(op.get("length", target_size - offset))
             require_method_range(offset, length, target_size, f"operation {op_id}")
@@ -1793,21 +1935,41 @@ def build_writes_for_target(
                 address = target_address + offset
                 resume = address + overwrite
 
-                if kind == "detour":
-                    trampoline_code = asm_code + absolute_jump(resume)
+                replay = op.get("replay", "none")
+                replayed = code[offset:offset + overwrite] if replay != "none" else b""
+                try:
+                    fixups = plan_replay(replayed, address) if replayed else []
+                except ValueError as exc:
+                    raise ValueError(f"operation {op_id}: {exc}") from exc
+                # Assemble behind the replayed bytes so .align stays page-relative.
+                body = assemble_x64(op["asm"], parameters, replayed) if replay == "before" else asm_code + replayed
+                replay_start = 0 if replay == "before" else len(asm_code)
+
+                def build_code(
+                    base: int, body: bytes = body, replay_start: int = replay_start, fixups: Any = fixups,
+                ) -> bytes:
+                    return relocate(body, base, replay_start, fixups)
+
+                if dry_run:
+                    trampoline = address + 0x1000
+                    jump = absolute_jump(trampoline) if kind == "detour" else relative_jump(address, trampoline)
+                    print(f"[dry-run] {op_id}: {len(body)}-byte trampoline; its address below is a placeholder")
+                elif kind == "detour":
                     trampoline, size = allocate_trampoline(
-                        libc, tid, syscall_address, pid, trampoline_code
+                        libc, tid, syscall_address,
+                        lambda base, build=build_code, resume=resume: build(base) + absolute_jump(resume),
                     )
                     jump = absolute_jump(trampoline)
                 else:
                     trampoline, size = allocate_relative_trampoline(
-                        libc, tid, syscall_address, pid, asm_code, address, resume
+                        libc, tid, syscall_address, pid, build_code, address, resume
                     )
                     jump = relative_jump(address, trampoline)
 
-                allocations.append((trampoline, size))
+                if not dry_run:
+                    allocations.append((trampoline, size))
                 if debug_enabled:
-                    for reference_offset, reference_size in rip_relative_data_references(asm_code):
+                    for reference_offset, reference_size in rip_relative_data_references(body):
                         watch_ranges.append({
                             "id": f"debug:{op_id}:trampoline:{trampoline + reference_offset:x}",
                             "address": trampoline + reference_offset,
@@ -1823,55 +1985,16 @@ def build_writes_for_target(
                             "value_type": "bytes",
                             "max_events": 0,
                         })
-                patch = jump + b"\\x90" * (overwrite - len(jump))
+                patch = jump + b"\x90" * (overwrite - len(jump))
                 original = code[offset:offset + overwrite]
                 writes.append(PlannedWrite(address, patch, original, op_id))
             continue
 
         if kind in {"rip-float", "rip-int"}:
-            displacement_offset = int(op.get("displacement_offset", 4))
-            instruction_size = int(op.get("instruction_size", 8))
-            if displacement_offset < 0 or displacement_offset + 4 > len(pattern):
-                raise ValueError(f"operation {op_id}: displacement is outside its signature")
-            if instruction_size < displacement_offset + 4:
-                raise ValueError(f"operation {op_id}: instruction_size does not include the displacement")
-
-            value_ref = op["value"]
-            is_parameter = isinstance(value_ref, str) and value_ref in parameters
-            if kind == "rip-float":
-                value = float(parameters[value_ref] if is_parameter else value_ref)
-                try:
-                    data = struct.pack("<f", value)
-                except (OverflowError, struct.error) as exc:
-                    raise ValueError(f"operation {op_id}: value is outside float32 range") from exc
-            else:
-                value = parameters[value_ref] if is_parameter else (
-                    int(value_ref, 0) if isinstance(value_ref, str) else int(value_ref)
-                )
-                width = int(op.get("width", 4))
-                if width not in {1, 2, 4, 8}:
-                    raise ValueError(f"operation {op_id}: rip-int width must be 1, 2, 4, or 8")
-                data = int(value).to_bytes(width, "little", signed=bool(op.get("signed", False)))
-
-            expected_values = op.get("expect")
-            allowed: list[bytes] | None = None
-            if expected_values is not None:
-                if kind == "rip-float":
-                    allowed = [struct.pack("<f", float(item)) for item in expected_values]
-                else:
-                    allowed = [
-                        int(item).to_bytes(len(data), "little", signed=bool(op.get("signed", False)))
-                        for item in expected_values
-                    ]
-
+            data, allowed = rip_values(op, parameters)
             for offset in matches:
-                displacement = int.from_bytes(
-                    code[offset + displacement_offset:offset + displacement_offset + 4],
-                    "little",
-                    signed=True,
-                )
-                destination = target_address + offset + instruction_size + displacement
-                old = read_remote(libc, tid, destination, len(data))
+                destination = rip_destination(op, code, target_address, offset)
+                old = read_original(destination, len(data))
                 if allowed is not None and old not in allowed and old != data:
                     raise RuntimeError(
                         f"operation {op_id}: referenced data was unexpected: {old.hex(' ')}"
@@ -1900,7 +2023,7 @@ def build_writes_for_target(
                 require_instruction_span(code, offset, length, f"operation {op_id}")
                 writes.append(
                     PlannedWrite(
-                        target_address + offset, b"\\x90" * length,
+                        target_address + offset, b"\x90" * length,
                         code[offset:offset + length], op_id,
                     )
                 )
@@ -1928,7 +2051,7 @@ def build_writes_for_target(
 
             require_method_range(offset, len(data), target_size, f"operation {op_id}")
             address = target_address + offset
-            old = read_remote(libc, tid, address, len(data))
+            old = read_original(address, len(data))
             if "expect_bytes" in op and old != bytes.fromhex(op["expect_bytes"]):
                 raise RuntimeError(f"operation {op_id}: offset bytes did not match expect_bytes")
             writes.append(PlannedWrite(address, data, old, op_id))
@@ -1954,21 +2077,182 @@ def append_watch_manifest(path: Path, pid: int, ranges: list[dict[str, Any]]) ->
             os.close(descriptor)
 
 
-def apply_target_patch(
-    pid: int, target_address: int, target_size: int,
-    operations: list[dict[str, Any]], parameters: dict[str, Any],
-    expected_start_time: int, expected_session: str,
-    debug_manifest: Path | None = None, debug_enabled: bool = False,
+class TargetBusy(RuntimeError):
+    """A thread would resume in the middle of bytes that are about to change."""
+
+
+@dataclass
+class TransactionPlan:
+    writes: list[PlannedWrite]
+    # Addresses at which no thread may resume or return once writes are live.
+    unsafe_ranges: list[tuple[int, int]]
+    retired: list[tuple[int, int]]
+    update_journal: Callable[[Journal], None]
+    watch_ranges: list[dict[str, Any]]
+
+
+@dataclass
+class StoppedProcess:
+    """A process whose threads are all ptrace-stopped by this worker."""
+    libc: Any
+    pid: int
+    tid: int
+    tids: list[int]
+    syscall_address: int
+    allocations: list[tuple[int, int]]
+    journal: Journal
+
+    def read(self, address: int, length: int) -> bytes:
+        return read_remote(self.libc, self.tid, address, length)
+
+
+MAX_STACK_SCAN = 8 * 1024 * 1024
+BUSY_RETRIES = 40
+MAX_STEPS = 64
+
+
+def ranges_in_use(process: StoppedProcess, ranges: list[tuple[int, int]]) -> set[int]:
+    """Return indexes of half-open ranges that any thread is executing or may return to.
+
+    Stacks are scanned conservatively for return addresses and for program
+    counters saved by interrupted signal handlers.
+    """
+    if not ranges:
+        return set()
+    low, high = min(start for start, _ in ranges), max(end for _, end in ranges)
+    mappings = process_mappings(process.pid)
+    used: set[int] = set()
+    with open(f"/proc/{process.pid}/mem", "rb", buffering=0) as memory:
+        for tid in process.tids:
+            registers = UserRegsStruct()
+            try:
+                ptrace_pointer(process.libc, PTRACE_GETREGS, tid, 0, ctypes.byref(registers))
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    continue
+                raise
+            values = [registers.rip]
+            stack = registers.rsp & ~7
+            end = next((m[1] for m in mappings if m[0] <= stack < m[1]), stack)
+            length = min(end - stack, MAX_STACK_SCAN)
+            if length:
+                memory.seek(stack)
+                data = memory.read(length)
+                words = array.array("Q", data[:len(data) & ~7])
+                values.extend(word for word in words if low <= word < high)
+            for index, (start, stop) in enumerate(ranges):
+                if any(start <= value < stop for value in values):
+                    used.add(index)
+    return used
+
+
+def step_out_of_ranges(process: StoppedProcess, ranges: list[tuple[int, int]]) -> None:
+    """Single-step threads which stopped inside a range until they leave it.
+
+    Retrying alone is not enough for hot loops, which tend to stop at the same
+    instruction every time. Threads that stay inside are left for the caller.
+    """
+    for tid in process.tids:
+        for _ in range(MAX_STEPS):
+            registers = UserRegsStruct()
+            try:
+                ptrace_pointer(process.libc, PTRACE_GETREGS, tid, 0, ctypes.byref(registers))
+                if not any(start <= registers.rip < stop for start, stop in ranges):
+                    break
+                if process.read(registers.rip, 2) == b"\x0f\x05":
+                    break  # A blocking system call would never report back.
+                ptrace_call(process.libc, PTRACE_SINGLESTEP, tid)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    break
+                raise
+            stop_signal = wait_for_stop(tid)
+            if stop_signal != signal.SIGTRAP:
+                PENDING_SIGNALS.setdefault(tid, []).append(stop_signal)
+                break
+
+
+def release_trampolines(process: StoppedProcess, trampolines: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Unmap unreachable trampolines and return those which must be kept for now."""
+    used = ranges_in_use(process, [(address, address + size) for address, size in trampolines])
+    kept = []
+    for index, (address, size) in enumerate(trampolines):
+        if index not in used:
+            try:
+                remote_syscall(
+                    process.libc, process.tid, process.syscall_address, SYS_MUNMAP, (address, size))
+                continue
+            except (OSError, RuntimeError) as exc:
+                print(f"[warning] could not release old trampoline 0x{address:x}: {exc}", file=sys.stderr)
+        kept.append((address, size))
+    return kept
+
+
+def coalesce_bytes(process: StoppedProcess, desired: dict[int, int], label: str) -> list[PlannedWrite]:
+    """Turn desired byte values into writes, leaving out ranges that already match."""
+    runs: list[tuple[int, bytearray]] = []
+    for address in sorted(desired):
+        if runs and address == runs[-1][0] + len(runs[-1][1]):
+            runs[-1][1].append(desired[address])
+        else:
+            runs.append((address, bytearray([desired[address]])))
+    writes = []
+    for address, data in runs:
+        current = process.read(address, len(data))
+        if current != data:
+            writes.append(PlannedWrite(address, bytes(data), current, label))
+    return writes
+
+
+def original_bytes(process: StoppedProcess, key: str, target: AppliedTarget) -> tuple[dict[int, int], bool]:
+    """Return the pre-patch bytes of an applied target and whether it is fully in place."""
+    overlay: dict[int, int] = {}
+    intact = True
+    for write in target.writes:
+        current = process.read(write.address, len(write.patched))
+        for index, value in enumerate(current):
+            if value not in (write.original[index], write.patched[index]):
+                raise RuntimeError(
+                    f"{key}: bytes at 0x{write.address:x} were changed by something else; restart the target"
+                )
+            overlay[write.address + index] = write.original[index]
+        intact = intact and current == write.patched
+    return overlay, intact
+
+
+def run_memory_transaction(
+    pid: int, expected_start_time: int, expected_session: str,
+    plan_changes: Callable[[StoppedProcess, int], TransactionPlan | None],
+    debug_manifest: Path | None = None,
 ) -> None:
+    """Stop the target and commit a plan, retrying while a thread is in the way."""
     if sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64") or WORD_SIZE != 8:
         raise RuntimeError("OSURP currently supports Linux x86_64 only")
     if os.geteuid() != 0:
         raise RuntimeError("internal patch worker must run as root")
+    with journal_lock():
+        for attempt in range(BUSY_RETRIES):
+            try:
+                _memory_transaction(
+                    pid, expected_start_time, expected_session,
+                    functools.partial(plan_changes, attempt=attempt), debug_manifest,
+                )
+                return
+            except TargetBusy as exc:
+                busy = exc
+            # Let the thread leave the patched code before stopping it again.
+            time.sleep(0.005 * (attempt + 1))
+    raise RuntimeError(f"{busy}; nothing was changed after {BUSY_RETRIES} attempts")
 
+
+def _memory_transaction(
+    pid: int, expected_start_time: int, expected_session: str,
+    plan_changes: Callable[[StoppedProcess], TransactionPlan | None],
+    debug_manifest: Path | None,
+) -> None:
     libc = get_libc()
     tids = attach_all_threads(libc, pid)
     allocations: list[tuple[int, int]] = []
-    watch_ranges: list[dict[str, Any]] = []
     changed_pages: list[tuple[int, int]] = []
     applied: list[PlannedWrite] = []
     syscall_address: int | None = None
@@ -1981,64 +2265,34 @@ def apply_target_patch(
         verify_process_identity(pid, expected_start_time, expected_session)
         tid = pid if pid in tids else tids[0]
         syscall_address = find_vdso_syscall(libc, tid, pid)
-        writes = build_writes_for_target(
-            pid, tid, syscall_address, target_address, target_size,
-            operations, parameters, allocations, watch_ranges, debug_enabled,
-        )
-        if debug_enabled:
-            detour_ids = {
-                operation["id"] for operation in operations
-                if operation.get("kind") in {"detour", "relative-detour"}
-            }
-            for write in writes:
-                # A detour's overwritten bytes are instructions, not data.
-                # Its RIP-relative literal references are registered above.
-                if write.label in detour_ids:
-                    continue
-                watch_ranges.append({
-                    "id": f"debug:{target_address:x}:{write.address:x}:{write.label}:{len(watch_ranges)}",
-                    "address": write.address,
-                    "length": len(write.data),
-                    "target_address": target_address,
-                    "output": None,
-                    "fields": [
-                        "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
-                        "address", "watch_address", "watch_size", "value_hex",
-                        "value", "value_after_hex", "value_after", "value_snapshot_hex",
-                        "value_snapshot", "value_type", "access", "watch_id",
-                    ],
-                    "value_type": "bytes",
-                    "max_events": 0,
-                })
-        if not writes:
-            if any(operation.get("kind") == "dump" for operation in operations):
-                print(f"[inspect] PID {pid}: read-only inspection completed; no memory writes")
-            elif not watch_ranges:
-                print(f"[already] PID {pid}: all operations for this target are already applied")
-            if watch_ranges and debug_manifest is not None:
-                append_watch_manifest(debug_manifest, pid, watch_ranges)
+        process = StoppedProcess(
+            libc, pid, tid, tids, syscall_address, allocations, load_journal(pid, expected_start_time))
+        plan = plan_changes(process)
+        if plan is None:
             return
+        step_out_of_ranges(process, plan.unsafe_ranges)
+        if ranges_in_use(process, plan.unsafe_ranges):
+            raise TargetBusy("a thread is executing or returning into the code being patched")
 
-        # A patch target is one transaction: no two operations may alias bytes.
-        ordered_writes = sorted(writes, key=lambda write: write.address)
-        for previous, current in zip(ordered_writes, ordered_writes[1:]):
-            if current.address < previous.address + len(previous.data):
-                raise RuntimeError(
-                    f"overlapping patch operations: {previous.label!r} and {current.label!r}"
-                )
-
-        mprotect_pages(
-            libc, tid, syscall_address, pid,
-            [(write.address, write.data) for write in writes], changed_pages,
-        )
+        previous_journal = load_journal(pid, expected_start_time)
+        journal = process.journal
+        plan.update_journal(journal)
+        journal.retired.extend(plan.retired)
         try:
-            for write in writes:
+            # Record first: bytes may then hold either state if this worker dies,
+            # and original_bytes() accepts both.
+            save_journal(journal)
+            mprotect_pages(
+                libc, tid, syscall_address, pid,
+                [(write.address, write.data) for write in plan.writes], changed_pages,
+            )
+            for write in plan.writes:
                 # Mark the write as attempted before touching remote memory:
                 # write_remote may fail after modifying only some machine words.
                 applied.append(write)
                 write_remote(libc, tid, write.address, write.data)
 
-            for write in writes:
+            for write in plan.writes:
                 actual = read_remote(libc, tid, write.address, len(write.data))
                 if actual != write.data:
                     raise RuntimeError(f"verification failed for operation {write.label!r}")
@@ -2061,20 +2315,19 @@ def apply_target_patch(
                     "[critical] retaining trampoline allocations because patched code may still reference them",
                     file=sys.stderr,
                 )
+            else:
+                save_journal(previous_journal)
             raise
 
-        # From this point onward the trampoline is reachable from live JIT code.
+        # From this point onward new trampolines are reachable from live JIT code.
         restore_protections(libc, tid, syscall_address, changed_pages)
         changed_pages.clear()
 
-        if watch_ranges and debug_manifest is not None:
-            append_watch_manifest(debug_manifest, pid, watch_ranges)
-
-        print(f"[applied] PID {pid}: {len(writes)} memory write(s)")
-        for write in writes:
-            print(f"  {write.label}: 0x{write.address:x} <- {write.data.hex(' ')}")
-        for address, size in allocations:
-            print(f"  trampoline: 0x{address:x} ({size} bytes allocated)")
+        if journal.retired:
+            journal.retired = release_trampolines(process, journal.retired)
+            save_journal(journal)
+        if plan.watch_ranges and debug_manifest is not None:
+            append_watch_manifest(debug_manifest, pid, plan.watch_ranges)
     finally:
         if changed_pages and syscall_address is not None:
             try:
@@ -2123,41 +2376,246 @@ def apply_target_patch(
             raise RuntimeError("target left stopped because patch cleanup could not be verified")
 
 
-def helper_main(args: list[str]) -> int:
-    if len(args) != 12:
-        fail("invalid internal worker arguments")
-    pid = int(args[1], 0)
-    address = int(args[2], 0)
-    size = int(args[3], 0)
-    patch_path = Path(args[4])
-    target_id = args[5]
-    params = tomllib.loads(args[6])
-    expected_digest = args[7]
-    expected_start_time = int(args[8], 0)
-    expected_session = args[9]
-    debug_manifest = Path(args[10]) if len(args) > 10 and args[10] != "-" else None
-    debug_enabled = len(args) > 11 and args[11] == "1"
-    verify_process_identity(pid, expected_start_time, expected_session)
+WATCH_FIELDS = [
+    "timestamp_ns", "perf_time_ns", "pid", "tid", "ip",
+    "address", "watch_address", "watch_size", "value_hex",
+    "value", "value_after_hex", "value_after", "value_snapshot_hex",
+    "value_snapshot", "value_type", "access", "watch_id",
+]
+
+
+def operations_fingerprint(operations: list[dict[str, Any]], parameters: dict[str, Any]) -> str:
+    """Identify operations together with only the parameters they actually use."""
+    used: dict[str, Any] = {}
+    for operation in operations:
+        for value in operation.values():
+            if not isinstance(value, str):
+                continue
+            names = [match.group(1) for match in PLACEHOLDER_RE.finditer(value)]
+            used.update((name, parameters[name]) for name in [*names, value] if name in parameters)
+    return hashlib.sha256(json.dumps([operations, used], sort_keys=True).encode()).hexdigest()
+
+
+def apply_target_patch(
+    pid: int, target_address: int, target_size: int,
+    operations: list[dict[str, Any]], parameters: dict[str, Any],
+    expected_start_time: int, expected_session: str,
+    debug_manifest: Path | None = None, debug_enabled: bool = False,
+    *, key: str, dry_run: bool = False,
+) -> None:
+    """Apply a target, or update it in place if an earlier version is installed.
+
+    `key` names the target in the process's journal (PATCH_ID/TARGET_ID).
+    """
+    fingerprint = operations_fingerprint(operations, parameters)
+    inspects = debug_enabled or any(op.get("kind") in {"dump", "watch"} for op in operations)
+    code_end = target_address + target_size
+
+    def plan_changes(process: StoppedProcess, attempt: int) -> TransactionPlan | None:
+        previous = process.journal.targets.get(key)
+        overlay: dict[int, int] = {}
+        if previous is not None:
+            if (previous.address, previous.size) != (target_address, target_size):
+                raise RuntimeError(f"{key}: the method moved after it was patched; restart the target")
+            overlay, intact = original_bytes(process, key, previous)
+            if intact and previous.fingerprint == fingerprint and not inspects:
+                print(f"[unchanged] PID {pid}: {key} is already up to date")
+                return None
+
+        watch_ranges: list[dict[str, Any]] = []
+        writes = build_writes_for_target(
+            pid, process.tid, process.syscall_address, target_address, target_size,
+            operations, parameters, process.allocations, watch_ranges, debug_enabled,
+            overlay=overlay, dry_run=dry_run, emit_dumps=attempt == 0,
+        )
+        if debug_enabled:
+            detour_ids = {
+                operation["id"] for operation in operations
+                if operation.get("kind") in {"detour", "relative-detour"}
+            }
+            for write in writes:
+                # A detour's overwritten bytes are instructions, not data.
+                # Its RIP-relative literal references are registered above.
+                if write.label in detour_ids:
+                    continue
+                watch_ranges.append({
+                    "id": f"debug:{target_address:x}:{write.address:x}:{write.label}:{len(watch_ranges)}",
+                    "address": write.address,
+                    "length": len(write.data),
+                    "target_address": target_address,
+                    "output": None,
+                    "fields": WATCH_FIELDS,
+                    "value_type": "bytes",
+                    "max_events": 0,
+                })
+
+        # A patch target is one transaction: no two operations may alias bytes.
+        ordered_writes = sorted(writes, key=lambda write: write.address)
+        for first, second in zip(ordered_writes, ordered_writes[1:]):
+            if second.address < first.address + len(first.data):
+                raise RuntimeError(
+                    f"overlapping patch operations: {first.label!r} and {second.label!r}"
+                )
+        for other_key, other in process.journal.targets.items():
+            if other_key != key and any(
+                write.address < item.address + len(item.patched)
+                and item.address < write.address + len(write.data)
+                for write in writes for item in other.writes
+            ):
+                raise RuntimeError(f"{key} changes bytes already patched by {other_key}")
+
+        desired = dict(overlay)
+        for write in writes:
+            desired.update(enumerate(write.data, write.address))
+        commits = coalesce_bytes(process, desired, key)
+
+        if dry_run:
+            print(f"[dry-run] PID {pid}: {key} matches; {len(writes)} write(s), none performed")
+        elif not commits:
+            if any(operation.get("kind") == "dump" for operation in operations) and not writes:
+                print(f"[inspect] PID {pid}: read-only inspection completed; no memory writes")
+            elif not watch_ranges:
+                print(f"[already] PID {pid}: all operations for this target are already applied")
+        else:
+            print(f"[patch] PID {pid}: {key}, {len(writes)} memory write(s)")
+        for write in writes:
+            print(f"  {write.label}: 0x{write.address:x} {write.original.hex(' ')} -> {write.data.hex(' ')}")
+        for address, size in process.allocations:
+            print(f"  trampoline: 0x{address:x} ({size} bytes allocated)")
+        if dry_run:
+            return None
+
+        # Instructions after the first one of a replaced span are not safe to
+        # resume at. Data written outside the method has no such constraint.
+        spans = [(write.address, len(write.data)) for write in writes]
+        spans += [(write.address, len(write.patched)) for write in (previous.writes if previous else [])]
+        applied = AppliedTarget(
+            target_address, target_size, fingerprint,
+            [AppliedWrite(write.address, write.original, write.data, write.label) for write in writes],
+            list(process.allocations),
+        )
+
+        def update_journal(journal: Journal) -> None:
+            journal.targets.pop(key, None)
+            if applied.writes:
+                journal.targets[key] = applied
+
+        return TransactionPlan(
+            commits,
+            [(start + 1, start + length) for start, length in spans
+             if length > 1 and target_address <= start < code_end],
+            previous.trampolines if previous else [], update_journal, watch_ranges,
+        )
+
+    run_memory_transaction(pid, expected_start_time, expected_session, plan_changes, debug_manifest)
+
+
+def revert_patches(
+    pid: int, selectors: list[str], expected_start_time: int, expected_session: str,
+) -> None:
+    """Restore original code for patch IDs or PATCH/TARGET keys; no selectors means all."""
+    def plan_changes(process: StoppedProcess, attempt: int) -> TransactionPlan | None:
+        keys = [
+            key for key in process.journal.targets
+            if not selectors or key in selectors or key.rsplit("/", 1)[0] in selectors
+        ]
+        if not keys:
+            print(f"[revert] PID {pid}: nothing to revert")
+            return None
+        desired: dict[int, int] = {}
+        unsafe: list[tuple[int, int]] = []
+        retired: list[tuple[int, int]] = []
+        for key in keys:
+            target = process.journal.targets[key]
+            desired.update(original_bytes(process, key, target)[0])
+            retired.extend(target.trampolines)
+            unsafe.extend(
+                (write.address + 1, write.address + len(write.patched)) for write in target.writes
+                if len(write.patched) > 1 and target.address <= write.address < target.address + target.size
+            )
+
+        def update_journal(journal: Journal) -> None:
+            for key in keys:
+                del journal.targets[key]
+                print(f"[reverted] PID {pid}: {key}")
+
+        return TransactionPlan(coalesce_bytes(process, desired, "revert"), unsafe, retired, update_journal, [])
+
+    run_memory_transaction(pid, expected_start_time, expected_session, plan_changes)
+
+
+def helper_main(request: dict[str, Any]) -> int:
+    """Run one privileged request created by run_privileged()."""
+    pid, start_time, session = request["pid"], request["start_time"], request["session"]
+    verify_process_identity(pid, start_time, session)
+    if request["action"] == "read":
+        with open(f"/proc/{pid}/mem", "rb", buffering=0) as memory:
+            memory.seek(request["address"])
+            sys.stdout.buffer.write(memory.read(request["size"]))
+        return 0
+
+    # Ctrl-C in the terminal also reaches this process. It must not interrupt a
+    # half-written transaction.
+    for interrupt in (signal.SIGINT, signal.SIGHUP):
+        signal.signal(interrupt, signal.SIG_IGN)
+    if request["action"] == "revert":
+        revert_patches(pid, request["selectors"], start_time, session)
+        return 0
+
+    patch_path = Path(request["patch_path"])
     raw_document = patch_path.read_bytes()
-    actual_digest = hashlib.sha256(raw_document).hexdigest()
-    if actual_digest != expected_digest:
+    if hashlib.sha256(raw_document).hexdigest() != request["digest"]:
         fail("patch file changed after validation; refusing to execute an unvalidated patch")
     doc = tomllib.loads(raw_document.decode("utf-8"))
-    ops = [dict(op) for op in doc.get("operations", []) if op.get("target") == target_id]
-    patch_id = doc.get("patch", {}).get("id", "patch")
+    active = set(request["variants"])
+    ops = [
+        dict(op) for op in doc.get("operations", [])
+        if op.get("target") == request["target_id"] and item_is_active(op, active)
+    ]
+    patch_id = doc["patch"]["id"]
     for operation in ops:
         if operation.get("kind") == "watch":
             operation["_watch_id"] = f"{patch_id}/{operation['id']}"
-        if operation.get("kind") == "watch" and operation.get("output"):
-            output = Path(operation["output"])
-            if not output.is_absolute():
-                output = patch_path.parent / output
-            operation["_output"] = str(output.resolve())
+            if operation.get("output"):
+                output = Path(operation["output"])
+                if not output.is_absolute():
+                    output = patch_path.parent / output
+                operation["_output"] = str(output.resolve())
     apply_target_patch(
-        pid, address, size, ops, params, expected_start_time, expected_session,
-        debug_manifest, debug_enabled,
+        pid, request["address"], request["size"], ops, request["parameters"], start_time, session,
+        Path(request["debug_manifest"]) if request["debug_manifest"] else None,
+        request["debug_enabled"],
+        key=f"{patch_id}/{request['target_id']}", dry_run=request["dry_run"],
     )
     return 0
+
+
+def run_privileged(
+    action: str, pid: int, start_time: int, session_id: str, *, capture: bool = False, **fields: Any,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a worker request as root; argv carries it as JSON, never through a shell."""
+    request = {"action": action, "pid": pid, "start_time": start_time, "session": session_id, **fields}
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    command = prefix + [sys.executable, str(PACKAGE_DIR / "worker.py"), "--_worker", json.dumps(request)]
+    # subprocess.run() kills its child on Ctrl-C, which could abandon a half-written
+    # transaction. Workers are short-lived, so act on the key once they finish.
+    with defer_interrupt():
+        return subprocess.run(command, stdout=subprocess.PIPE if capture else None)
+
+
+@contextlib.contextmanager
+def defer_interrupt() -> Iterator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Python delivers signals to the main thread only.
+        return
+    interrupted: list[int] = []
+    previous = signal.signal(signal.SIGINT, lambda number, _frame: interrupted.append(number))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 def run_privileged_patch(
@@ -2165,23 +2623,14 @@ def run_privileged_patch(
     session_id: str, expected_start_time: int,
     extra_parameters: dict[str, Any] | None = None,
     debug_manifest: Path | None = None, debug_enabled: bool = False,
+    *, variants: set[str] | None = None, dry_run: bool = False,
 ) -> int:
-    # TOML inline table is used as a safe, stdlib-only transport to the root helper.
-    all_parameters = dict(patch.parameters)
-    all_parameters.update(extra_parameters or {})
-    pairs = []
-    for key, value in all_parameters.items():
-        if isinstance(value, bool):
-            rendered = "true" if value else "false"
-        elif isinstance(value, (int, float)):
-            rendered = str(value)
-        else:
-            rendered = json.dumps(str(value))
-        pairs.append(f"{key} = {rendered}")
-    params_toml = "\n".join(pairs)
-    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    command = prefix + [sys.executable, str(Path(__file__).resolve().parent / "worker.py"), "--_worker",
-                        str(pid), hex(address), hex(size), str(patch.path.resolve()), target_id,
-                        params_toml, patch.content_sha256, str(expected_start_time), session_id,
-                        str(debug_manifest) if debug_manifest else "-", "1" if debug_enabled else "0"]
-    return subprocess.run(command, text=True).returncode
+    sys.stdout.flush()
+    return run_privileged(
+        "apply", pid, expected_start_time, session_id,
+        address=address, size=size, patch_path=str(patch.path.resolve()), target_id=target_id,
+        parameters={**patch.parameters, **(extra_parameters or {})}, digest=patch.content_sha256,
+        variants=sorted(variants or ()),
+        debug_manifest=str(debug_manifest) if debug_manifest else None,
+        debug_enabled=debug_enabled, dry_run=dry_run,
+    ).returncode

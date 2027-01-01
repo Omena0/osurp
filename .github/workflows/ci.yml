@@ -16,7 +16,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Python syntax
-        run: python -m compileall -q runtime_patcher osurp osurp_watch.py
+        run: python -m compileall -q runtime_patcher osurp tests
       - name: Validate patch files and configuration
         run: python -m osurp --validate
       - name: Unit tests for the generic patch engine
@@ -29,3 +29,7 @@ jobs:
         run: dotnet build prejit/native/tests/ProfilerProbe.csproj --configuration Release --nologo
       - name: Verify native profiler re-enables managed startup hooks
         run: python prejit/native/tests/run_probe.py
+      - name: Build end-to-end fixture
+        run: dotnet build tests/e2e/Fixture.csproj --configuration Release --nologo
+      - name: Patch, update, and revert a live CoreCLR process
+        run: python tests/e2e/run_e2e.py

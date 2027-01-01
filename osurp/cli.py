@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from runtime_patcher.engine import *  # noqa: F403
+from runtime_patcher.tools import (
+    PatchSession, _snapshot, add_tool_arguments, check_tool_arguments, has_process_tool, run_live,
+    run_process_tool,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -24,7 +28,7 @@ Each .patch file contains [patch] metadata, optional [parameters.*], [[targets]]
 and [[operations]]. Targets select JIT methods from perf-map symbols. A target
 may declare a prejit array to have the managed startup hook compile a method
 before normal initialization. Operations describe memory writes, signature
-replacements, RIP-relative data updates, dumps, or assembled detours.
+replacements, RIP-relative data updates, dumps, assembled detours, or IL changes.
 See the documentation and patches/ for complete examples.
 """)
 
@@ -48,7 +52,9 @@ def main() -> int:
         "--startup-gate-timeout", type=int,
         help="seconds to hold target initialization for startup patches (default: 15)",
     )
+    add_tool_arguments(parser)
     args = parser.parse_args()
+    check_tool_arguments(parser, args)
 
     config_path = args.config.expanduser().resolve()
     config = load_config(config_path)
@@ -85,17 +91,22 @@ def main() -> int:
     patch_dir = args.patch_dir.expanduser() if args.patch_dir else Path(general.get("patch_dir", "patches")).expanduser()
     if not patch_dir.is_absolute():
         patch_dir = (config_path.parent / patch_dir).resolve()
+
+    def watched_files() -> list[Path]:
+        return [config_path, *patch_dir.glob("*.patch")]
+
+    initial_files = _snapshot(watched_files())
     patches = load_patches(patch_dir, overrides, config)
-    if not patches:
+    if not patches and not has_process_tool(args):
         fail(f"no valid enabled .patch files found in {patch_dir}")
     if args.validate:
         print(f"Validated {len(patches)} patch file(s). No process launched or attached.")
         return 0
 
-    monitor_enabled = args.watch_patches or any(
+    monitor_enabled = not args.dry_run and not has_process_tool(args) and (args.watch_patches or any(
         operation.get("kind") == "watch"
         for patch in patches for operation in patch.document["operations"]
-    )
+    ))
     if monitor_enabled and os.geteuid() != 0:
         # Workers and the detached watcher both use sudo -n. Authenticate once
         # while stdin is still interactive so neither can fail after patching.
@@ -116,11 +127,6 @@ def main() -> int:
         for patch in patches
         for target in patch.document["targets"]
     ]
-    pending: dict[tuple[str, str], tuple[LoadedPatch, dict[str, Any]]] = {
-        (patch.patch_id, target["id"]): (patch, target)
-        for patch, target in all_targets
-    }
-
     timeout = args.timeout if args.timeout is not None else int(general.get("timeout", WAIT_TIMEOUT))
     poll_interval = args.poll_interval if args.poll_interval is not None else float(general.get("poll_interval", POLL_INTERVAL))
     startup_gate_timeout = (
@@ -139,8 +145,14 @@ def main() -> int:
     if len(running) > 1:
         fail("multiple OSURP-instrumented CoreCLR processes are running; close extras or use a separate checkout")
 
+    if has_process_tool(args):
+        if not running:
+            fail("no OSURP-instrumented CoreCLR process is running")
+        return run_process_tool(args, running[0], patches)
+
     app: subprocess.Popen | None = None
     plan_file: Path | None = None
+    il_plan_file: Path | None = None
     if running:
         session_pid = running[0]
         instrumented, reason = process_has_osurp_environment(session_pid, startup_hook, native_profiler)
@@ -148,7 +160,10 @@ def main() -> int:
             fail(f"existing CoreCLR process (PID {session_pid}) is not ready for OSURP: {reason}")
         session_id = read_process_environment(session_pid)["OSURP_SESSION_ID"]
         started_ns = 0
+        authenticate_sudo()
         print(f"[attach] Found OSURP-instrumented CoreCLR process: PID {session_pid}")
+        if any(target.get("source") == "il" for _, target in all_targets):
+            print("[il] IL patches keep the values they were launched with; restart the target to change them")
     else:
         command = args.launch if args.launch is not None else general.get("command")
         if command is None:
@@ -160,6 +175,7 @@ def main() -> int:
         try:
             argv, working_directory = resolve_launch_command(command, configured_cwd)
             plan_file = create_prejit_plan_file(patches)
+            il_plan_file = create_il_plan_file(patches, args.dry_run)
         except (OSError, ValueError, TypeError) as exc:
             fail(str(exc))
 
@@ -179,6 +195,9 @@ def main() -> int:
             "CORECLR_PROFILER_PATH": str(native_profiler),
             "CORECLR_PROFILER_PATH_64": str(native_profiler),
         })
+        env.pop("OSURP_IL_PLAN", None)
+        if il_plan_file is not None:
+            env["OSURP_IL_PLAN"] = str(il_plan_file)
         hook_paths = [path for path in env.get("DOTNET_STARTUP_HOOKS", "").split(os.pathsep) if path]
         if str(startup_hook) not in hook_paths:
             hook_paths.append(str(startup_hook))
@@ -191,196 +210,156 @@ def main() -> int:
         print(f"[profiler] {native_profiler} ({PROFILER_CLSID})")
         print(f"[patches] {len(patches)} patch file(s), {len(all_targets)} targets")
         try:
-            app = subprocess.Popen(argv, cwd=str(working_directory), env=env)
+            # Ctrl-C ends live mode; a separate session keeps it from ending the target too.
+            app = subprocess.Popen(argv, cwd=str(working_directory), env=env, start_new_session=args.live)
         except OSError as exc:
-            if plan_file is not None:
-                plan_file.unlink(missing_ok=True)
+            for path in (plan_file, il_plan_file):
+                if path is not None:
+                    path.unlink(missing_ok=True)
             fail(f"could not launch target command: {exc}")
         print(f"[process] launcher PID {app.pid}")
 
     print("[watch] Each JIT target is discovered and patched independently.")
     print("[watch] CoreCLR profiling enables perf maps; patch-declared pre-JIT targets are prepared before initialization.\n")
 
-    failed = False
-    done: set[tuple[str, str]] = set()
-    resolved_entries: dict[str, tuple[int, int, int, int, Path, str]] = {}
-    targets_for_lookup = [(patch.patch_id, target) for patch, target in all_targets]
     deadline = time.monotonic() + timeout
     last_notice = 0.0
-    last_sudo_refresh = time.monotonic()
     launcher_exit_reported = False
     bootstrap_started = time.monotonic()
     profiler_ready_pids: set[int] = set()
     gate_wait_started: dict[int, float] = {}
-    startup_gate_ready_pids: set[int] = set()
     startup_gate_ready_at: dict[int, float] = {}
     startup_gate_released: set[int] = set()
     gate_diagnostics_printed = False
 
-    while pending and time.monotonic() < deadline:
+    def can_patch(pid: int) -> bool:
+        """Patch only once the profiler is up and the hook holds the startup gate."""
+        if pid not in profiler_ready_pids:
+            return False
+        if Path(f"/tmp/osurp-prejit-{pid}.ready").is_file():
+            return True
+        waited = time.monotonic() - gate_wait_started.setdefault(pid, time.monotonic())
+        if waited >= 75:
+            log_path = Path(f"/tmp/osurp-prejit-{pid}.log")
+            log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no startup-hook log>"
+            raise RuntimeError(
+                f"managed startup hook did not complete its preparation gate for PID {pid}; "
+                f"see {log_path}\n{log_text}"
+            )
+        return False
+
+    def release_gate(pid: int, status: str) -> None:
+        Path(f"/tmp/osurp-prejit-{pid}.release").write_text(status + "\n", encoding="utf-8")
+        startup_gate_released.add(pid)
+
+    session = PatchSession(
+        patches, session_id, started_ns, debug_manifest=debug_manifest,
+        watch_patches=args.watch_patches, dry_run=args.dry_run, can_patch=can_patch,
+    )
+    runtime_pids: list[int] = []
+    next_process_scan = 0.0
+
+    while session.pending and time.monotonic() < deadline:
         now = time.monotonic()
-        for pid in find_session_runtime_processes(session_id):
-            marker = Path(f"/tmp/osurp-profiler-{pid}.ready")
-            if marker.is_file():
-                profiler_ready_pids.add(pid)
-            elif now - bootstrap_started >= 20:
-                log_path = Path(f"/tmp/osurp-profiler-{pid}.log")
-                log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no profiler log>"
-                print(
-                    f"[error] native CoreCLR profiler did not initialize for PID {pid}; "
-                    f"see {log_path}",
-                    file=sys.stderr,
-                )
-                if log_text:
-                    print(log_text, file=sys.stderr)
-                failed = True
-                pending.clear()
+        if now >= next_process_scan:
+            # Reading every process's environment is the costliest part of a pass.
+            runtime_pids = find_session_runtime_processes(session_id)
+            next_process_scan = now + (1.0 if runtime_pids else 0.1)
+            if app is None and not runtime_pids:
+                print("[error] target process exited", file=sys.stderr)
+                session.failed = True
                 break
-
-            startup_ready_marker = Path(f"/tmp/osurp-prejit-{pid}.ready")
-            if startup_ready_marker.is_file():
-                startup_gate_ready_pids.add(pid)
-                startup_gate_ready_at.setdefault(pid, now)
-                readiness = startup_ready_marker.read_text(errors="replace").strip()
-                if readiness.startswith("partial:"):
-                    print(
-                        f"[error] startup pre-JIT preparation was incomplete for PID {pid}; "
-                        f"see /tmp/osurp-prejit-{pid}.log",
-                        file=sys.stderr,
-                    )
-                    failed = True
-        if not pending:
-            break
-
         try:
-            entries = find_target_entries(session_id, started_ns, targets_for_lookup)
+            for pid in runtime_pids:
+                if pid not in profiler_ready_pids:
+                    if Path(f"/tmp/osurp-profiler-{pid}.ready").is_file():
+                        profiler_ready_pids.add(pid)
+                    elif now - bootstrap_started >= 20:
+                        log_path = Path(f"/tmp/osurp-profiler-{pid}.log")
+                        log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no profiler log>"
+                        raise RuntimeError(
+                            f"native CoreCLR profiler did not initialize for PID {pid}; see {log_path}\n{log_text}"
+                        )
+                startup_ready_marker = Path(f"/tmp/osurp-prejit-{pid}.ready")
+                if pid not in startup_gate_ready_at and startup_ready_marker.is_file():
+                    startup_gate_ready_at[pid] = now
+                    if startup_ready_marker.read_text(errors="replace").startswith("partial:"):
+                        print(
+                            f"[error] startup pre-JIT preparation was incomplete for PID {pid}; "
+                            f"see /tmp/osurp-prejit-{pid}.log",
+                            file=sys.stderr,
+                        )
+                        session.failed = True
+            session.poll(runtime_pids)
         except RuntimeError as exc:
             print(f"[error] {exc}", file=sys.stderr)
-            failed = True
-            pending.clear()
+            session.failed = True
+            session.pending.clear()
             break
-        resolved_entries.update(entries)
-
-        for key, (patch, target) in list(pending.items()):
-            target_key = f"{patch.patch_id}/{target['id']}"
-            entry = resolved_entries.get(target_key)
-            if entry is None:
-                continue
-
-            pid, discovered_start_time, address, size, map_path, method_name = entry
-            if pid not in profiler_ready_pids:
-                continue
-
-            startup_ready = Path(f"/tmp/osurp-prejit-{pid}.ready")
-            if not startup_ready.is_file():
-                gate_wait_started.setdefault(pid, now)
-                if now - gate_wait_started[pid] >= 75:
-                    log_path = Path(f"/tmp/osurp-prejit-{pid}.log")
-                    log_text = log_path.read_text(errors="replace") if log_path.is_file() else "<no startup-hook log>"
-                    print(
-                        f"[error] managed startup hook did not complete its preparation gate for PID {pid}; "
-                        f"see {log_path}",
-                        file=sys.stderr,
-                    )
-                    if log_text:
-                        print(log_text, file=sys.stderr)
-                    failed = True
-                    pending.clear()
-                    break
-                continue
-
-            dependencies = target.get("requires", [])
-            unresolved = [
-                dependency for dependency in dependencies
-                if f"{patch.patch_id}/{dependency}" not in resolved_entries
-            ]
-            if unresolved:
-                continue
-
-            if target.get("discovery_only"):
-                print(f"[dependency] {target_key}: {method_name} at 0x{address:x}")
-                done.add(key)
-                del pending[key]
-                continue
-
-            extra_parameters: dict[str, Any] = {}
-            for dependency in dependencies:
-                dependency_entry = resolved_entries[f"{patch.patch_id}/{dependency}"]
-                extra_name = "_target_" + dependency.replace("-", "_")
-                extra_parameters[extra_name] = dependency_entry[2]
-
-            print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
-            print(f"         {method_name}")
-            rc = run_privileged_patch(
-                pid, address, size, patch, target["id"], session_id,
-                discovered_start_time, extra_parameters, debug_manifest, args.watch_patches,
-            )
-            if rc == 0:
-                done.add(key)
-                del pending[key]
-            else:
-                print(f"[failed] {target_key} (worker exit {rc}); not retrying this target", file=sys.stderr)
-                failed = True
-                del pending[key]
 
         now = time.monotonic()
-        if pending:
-            for pid, ready_at in list(startup_gate_ready_at.items()):
-                if pid in startup_gate_released or now - ready_at < startup_gate_timeout:
+        if session.pending:
+            for pid, ready_at in startup_gate_ready_at.items():
+                if pid in startup_gate_released:
                     continue
-
+                if not session.waits_for_native_targets:
+                    # The profiler patches IL as assemblies load, which needs the
+                    # target to continue starting up.
+                    release_gate(pid, "complete")
+                    print(f"[pre-jit] released startup gate for PID {pid}; waiting for IL targets to load")
+                    continue
+                if now - ready_at < startup_gate_timeout:
+                    continue
                 if not gate_diagnostics_printed:
                     print(
                         f"[pre-jit] {startup_gate_timeout}s grace period expired; "
                         "releasing target initialization while continuing target discovery."
                     )
                     diagnose_unresolved_targets(
-                        session_id, started_ns, targets_for_lookup, set(resolved_entries)
+                        session_id, started_ns, session.lookup, set(session.resolved)
                     )
                     gate_diagnostics_printed = True
-
-                release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
-                release_path.write_text(
-                    "partial: OSURP startup gate grace period expired\n", encoding="utf-8"
-                )
-                startup_gate_released.add(pid)
+                release_gate(pid, "partial: OSURP startup gate grace period expired")
                 print(
                     f"[pre-jit] released startup gate for PID {pid}; "
                     "late targets will still be patched if discovered."
                 )
 
-        if os.geteuid() != 0 and now - last_sudo_refresh >= 25:
-            refresh_sudo_ticket()
-            last_sudo_refresh = now
-
-        if pending and now - last_notice >= 10:
-            names = ", ".join(f"{patch_id}/{target_id}" for (patch_id, target_id) in pending)
-            print(f"[watch] Waiting for: {names}")
+        if session.pending and now - last_notice >= 10:
+            print("[watch] Waiting for: " + ", ".join("/".join(key) for key in session.pending))
             last_notice = now
 
         if app is not None and app.poll() is not None and not launcher_exit_reported:
             print(f"[warning] launch process exited ({app.returncode}); continuing to monitor its runtime process")
             launcher_exit_reported = True
-        time.sleep(poll_interval)
+        if args.live and runtime_pids and all(
+            pid in startup_gate_released for pid in runtime_pids
+        ):
+            # Live mode keeps looking for methods that are compiled later.
+            break
+        if session.pending:
+            time.sleep(poll_interval)
 
-    if pending:
+    if session.pending and not args.live:
         print("[timeout] JIT targets not discovered:")
-        for (patch_id, target_id), (patch, target) in pending.items():
-            print(f"  {patch_id}/{target_id}")
-        failed = True
+        for key in session.pending:
+            print(f"  {'/'.join(key)}")
+        session.failed = True
 
-    hook_pids = sorted(
-        startup_gate_ready_pids | {entry[0] for entry in resolved_entries.values()}
-    )
-    for pid in hook_pids:
+    resolved_entries = session.resolved
+    hook_pids = {*runtime_pids, *startup_gate_ready_at, *(entry[0] for entry in resolved_entries.values())}
+    # Patching can finish or fail before the hook reaches its gate. Wait for it,
+    # or the target would sit there until the gate itself times out.
+    gate_deadline = time.monotonic() + 10
+    for pid in sorted(hook_pids - startup_gate_released):
         ready_path = Path(f"/tmp/osurp-prejit-{pid}.ready")
-        if ready_path.is_file():
-            if pid in startup_gate_released:
-                continue
-            release_path = Path(f"/tmp/osurp-prejit-{pid}.release")
-            status = "complete" if not failed and not pending else "partial"
-            release_path.write_text(status + "\n", encoding="utf-8")
-            startup_gate_released.add(pid)
+        while not ready_path.is_file() and Path(f"/proc/{pid}").exists() and time.monotonic() < gate_deadline:
+            time.sleep(0.02)
+        # The hook clears stale markers before it creates its log, so a release
+        # written after that is still honoured if the gate is reached later.
+        if ready_path.is_file() or Path(f"/tmp/osurp-prejit-{pid}.log").is_file():
+            status = "complete" if not session.failed and not session.pending else "partial"
+            release_gate(pid, status)
             print(f"[pre-jit] startup gate confirmed and released for PID {pid} ({status})")
 
     if monitor_enabled and debug_manifest is not None and debug_manifest.is_file():
@@ -418,7 +397,7 @@ def main() -> int:
                 _, watched_start, _, _, _, _ = identity
                 prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
                 command = prefix + [
-                    sys.executable, str(Path(__file__).resolve().parent / "worker.py"), "--_debug-watch",
+                    sys.executable, str(PACKAGE_DIR / "worker.py"), "--_debug-watch",
                     str(watched_pid), str(watched_start), session_id,
                     str(debug_manifest), str(debug_output),
                 ]
@@ -493,8 +472,20 @@ def main() -> int:
         else:
             print("[debug] no memory ranges were modified or explicitly watched")
         debug_manifest.unlink(missing_ok=True)
-    if plan_file is not None:
-        plan_file.unlink(missing_ok=True)
-    if done:
-        print(f"[done] Completed {len(done)} target(s).")
-    return 1 if failed else 0
+    for path in (plan_file, il_plan_file):
+        if path is not None:
+            path.unlink(missing_ok=True)
+    if session.done:
+        print(f"[done] Completed {len(session.done)} target(s).")
+    if args.live and runtime_pids:
+        pid = runtime_pids[0]
+        try:
+            start_time = process_start_time(pid)
+        except (OSError, RuntimeError, ValueError):
+            fail("target process exited before live mode started")
+        return run_live(
+            session, pid, start_time,
+            lambda: load_patches(patch_dir, overrides, load_config(config_path)),
+            watched_files, initial_files,
+        )
+    return 1 if session.failed else 0

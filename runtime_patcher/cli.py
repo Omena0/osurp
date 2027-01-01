@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .engine import *  # noqa: F403
+from .tools import (
+    PatchSession, _snapshot, add_tool_arguments, check_tool_arguments, has_process_tool, run_live,
+    run_process_tool,
+)
 
 
 def _positive_pid(value: str) -> int:
@@ -49,7 +53,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--version", action="version", version=f"runtime-patcher {VERSION}")
     parser.add_argument("pid", type=_positive_pid, help="PID of the process to patch")
-    parser.add_argument("patches", nargs="+", type=Path, metavar="PATCH_PATH",
+    parser.add_argument("patches", nargs="*", type=Path, metavar="PATCH_PATH",
                         help=".patch file or directory (directories are searched recursively)")
     parser.add_argument("--set", action="append", default=[], metavar="PATCH.PARAM=VALUE",
                         help="override a patch parameter")
@@ -60,15 +64,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help=f"seconds to wait for JIT targets (default: {WAIT_TIMEOUT})")
     parser.add_argument("--poll-interval", type=float, default=POLL_INTERVAL,
                         help=f"target discovery interval in seconds (default: {POLL_INTERVAL})")
+    add_tool_arguments(parser)
     args = parser.parse_args(argv)
+    check_tool_arguments(parser, args)
+    if not args.patches and not has_process_tool(args):
+        parser.error("the following arguments are required: PATCH_PATH")
 
     if args.timeout <= 0 or not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         fail("timeout and poll interval must be finite and positive")
+    def patch_files() -> list[Path]:
+        return [
+            path for source in args.patches
+            for path in (source.rglob("*.patch") if source.is_dir() else [source])
+        ]
+
+    initial_files = _snapshot(patch_files())
     try:
         patches = load_patches(args.patches, _parse_overrides(args.set))
     except (OSError, ValueError) as exc:
         fail(str(exc))
-    if not patches:
+    if not patches and not has_process_tool(args):
         fail("no enabled .patch files were found in the supplied paths")
     all_targets: list[tuple[LoadedPatch, dict[str, Any]]] = [
         (patch, target) for patch in patches for target in patch.document["targets"]
@@ -82,16 +97,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         started_time = process_start_time(pid)
     except (OSError, ValueError, RuntimeError) as exc:
         fail(f"cannot inspect target PID {pid}: {exc}")
+    if has_process_tool(args):
+        return run_process_tool(args, pid, patches)
     session_id = read_process_environment(pid).get("OSURP_SESSION_ID", "")
     perf_map = Path(f"/tmp/perf-{pid}.map")
     if not perf_map.is_file():
         fail(f"{perf_map} is missing; the target must expose a CoreCLR perf map (DOTNET_PerfMapEnabled=3)")
     print(f"[attach] PID {pid}; perf map {perf_map}")
 
-    monitor_enabled = args.watch_patches or any(
+    monitor_enabled = not args.dry_run and (args.watch_patches or any(
         operation.get("kind") == "watch"
         for patch in patches for operation in patch.document["operations"]
-    )
+    ))
     if os.geteuid() != 0:
         authenticate_sudo()
     debug_manifest: Path | None = None
@@ -100,79 +117,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.close(descriptor)
         debug_manifest = Path(name)
 
-    pending: dict[tuple[str, str], tuple[LoadedPatch, dict[str, Any]]] = {
-        (patch.patch_id, target["id"]): (patch, target)
-        for patch, target in all_targets
-    }
-    targets_for_lookup = [(patch.patch_id, target) for patch, target in all_targets]
-    resolved_entries: dict[str, tuple[int, int, int, int, Path, str]] = {}
-    done: set[tuple[str, str]] = set()
-    failed = False
+    session = PatchSession(
+        patches, session_id, process_id=pid, debug_manifest=debug_manifest,
+        watch_patches=args.watch_patches, dry_run=args.dry_run,
+    )
     deadline = time.monotonic() + args.timeout
     last_notice = 0.0
-    last_sudo_refresh = time.monotonic()
 
     print(f"[patches] {len(patches)} file(s), {len(all_targets)} target(s)")
-    while pending and time.monotonic() < deadline:
+    while session.pending and time.monotonic() < deadline:
         try:
             if process_start_time(pid) != started_time:
                 raise ProcessLookupError(f"target PID {pid} exited or was reused")
-            entries = find_target_entries(session_id, 0, targets_for_lookup, process_id=pid)
+            session.poll([pid])
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"[error] {exc}", file=sys.stderr)
-            failed = True
+            session.failed = True
             break
-        resolved_entries.update(entries)
         now = time.monotonic()
-        for key, (patch, target) in list(pending.items()):
-            target_key = f"{patch.patch_id}/{target['id']}"
-            entry = resolved_entries.get(target_key)
-            if entry is None:
-                continue
-            target_pid, discovered_start, address, size, _map_path, method_name = entry
-            if target_pid != pid:
-                continue
-            dependencies = target.get("requires", [])
-            if any(f"{patch.patch_id}/{dependency}" not in resolved_entries for dependency in dependencies):
-                continue
-            if target.get("discovery_only"):
-                print(f"[dependency] {target_key}: {method_name} at 0x{address:x}")
-                done.add(key)
-                del pending[key]
-                continue
-            extra_parameters: dict[str, Any] = {}
-            for dependency in dependencies:
-                extra_parameters["_target_" + dependency.replace("-", "_")] = resolved_entries[
-                    f"{patch.patch_id}/{dependency}"
-                ][2]
-            print(f"[target] {target_key}: PID {pid}, 0x{address:x}+0x{size:x}")
-            print(f"         {method_name}")
-            result = run_privileged_patch(
-                pid, address, size, patch, target["id"], session_id,
-                discovered_start, extra_parameters, debug_manifest, args.watch_patches,
-            )
-            if result == 0:
-                done.add(key)
-                del pending[key]
-            else:
-                print(f"[failed] {target_key} (worker exit {result}); not retrying", file=sys.stderr)
-                failed = True
-                del pending[key]
-
-        if os.geteuid() != 0 and time.monotonic() - last_sudo_refresh >= 25:
-            refresh_sudo_ticket()
-            last_sudo_refresh = time.monotonic()
-        if pending and now - last_notice >= 10:
-            print("[watch] Waiting for: " + ", ".join(f"{a}/{b}" for a, b in pending))
+        if session.pending and now - last_notice >= 10:
+            print("[watch] Waiting for: " + ", ".join("/".join(key) for key in session.pending))
             last_notice = now
-        if pending:
+        if session.pending and args.live:
+            # Live mode keeps looking for methods that are compiled later.
+            break
+        if session.pending:
             time.sleep(args.poll_interval)
 
-    if pending:
+    if session.pending and not args.live:
         print("[timeout] JIT targets not discovered:", file=sys.stderr)
-        for patch_id, target_id in pending:
-            print(f"  {patch_id}/{target_id}", file=sys.stderr)
-        failed = True
+        for key in session.pending:
+            print(f"  {'/'.join(key)}", file=sys.stderr)
+        session.failed = True
 
     if monitor_enabled and debug_manifest is not None:
         records = [json.loads(line) for line in debug_manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -195,16 +171,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     watcher = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
             except OSError as exc:
                 print(f"[watch] could not start watcher: {exc}", file=sys.stderr)
-                failed = True
+                session.failed = True
             else:
                 print(f"[watch] monitor PID {watcher.pid}; log: {output}; diagnostics: {watcher_log}")
         else:
             print("[debug] no memory ranges were modified or explicitly watched")
         debug_manifest.unlink(missing_ok=True)
 
-    if done:
-        print(f"[done] Completed {len(done)} target(s).")
-    return 1 if failed else 0
+    if session.done:
+        print(f"[done] Completed {len(session.done)} target(s).")
+    if args.live:
+        return run_live(
+            session, pid, started_time,
+            lambda: load_patches(args.patches, _parse_overrides(args.set)), patch_files, initial_files,
+        )
+    return 1 if session.failed else 0
 
 
 if __name__ == "__main__":

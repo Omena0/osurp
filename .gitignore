@@ -9,3 +9,5 @@ prejit/native/tests/bin/
 prejit/native/tests/obj/
 
 osurp-debug.jsonl
+tests/e2e/bin/
+tests/e2e/obj/

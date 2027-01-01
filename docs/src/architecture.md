@@ -12,7 +12,9 @@ The session identifier lets OSURP find the correct CoreCLR process and perf map 
 
 Some published CoreCLR runtimes disable the startup-hook provider. OSURP's native profiler uses the CoreCLR profiling API to locate and validate the metadata signature of System.StartupHookProvider.get_IsSupported() in System.Private.CoreLib.dll. Before that getter is JIT-compiled, it replaces its IL body with a tiny method that returns true.
 
-This is CoreCLR bootstrap code, not target-application patch logic. It does not modify the runtime assembly or runtime configuration on disk.
+The profiler also records the name, version, and MVID of each loaded assembly, and applies [IL patches](patch-format.md#il-targets) from a plan generated from the patch files. It does this when a module finishes loading, before any of its methods can be compiled. Results are reported in /tmp/osurp-profiler-PID.il.
+
+The startup-hook switch is CoreCLR bootstrap code, not target-application patch logic. It does not modify the runtime assembly or runtime configuration on disk.
 
 ## Patch-declared pre-JIT plan
 
@@ -22,7 +24,7 @@ The hook contains no application-specific type names. It waits until the assembl
 
 ## JIT method discovery
 
-CoreCLR writes perf-map entries containing native method addresses, sizes, and runtime method names. OSURP scans maps belonging to its launch session and matches each patch target against its declared selector.
+CoreCLR writes perf-map entries containing native method addresses, sizes, and runtime method names. OSURP reads newly appended lines of maps belonging to its launch session and matches each patch target against its declared selector.
 
 Target selection defaults to unique: ambiguity is an error. A patch can explicitly request the first or last candidate when method-map ordering is meaningful.
 
@@ -40,6 +42,12 @@ Absolute detours use a RIP-relative indirect jump that does not consume a genera
 
 Trampoline pages are writable while being populated, then changed to read/execute. Target code pages are changed to writable and non-executable while patch writes are applied, then restored to their original permissions. Unpublished trampolines are released on failure; potentially live trampolines are retained if rollback cannot be proven complete.
 
+## Patch record
+
+The worker stores each applied target in /run/osurp/PID-STARTTIME.json: original bytes, patched bytes, and trampoline addresses. Updates and reverts start from this record and stop if the code was changed by anything else.
+
+Replaced trampolines are unmapped once no thread is executing or returning into them, based on all program counters and a conservative stack scan. Those still in use are retried during the next transaction. Records of processes that have exited are deleted.
+
 ## Scope
 
-The current backend is Linux x86-64 and CoreCLR perf-map based. It does not provide ARM64, Windows, Mono, native-symbol discovery, automatic instruction relocation, or a general-purpose disassembler/assembler framework. Detour authors must know the target method's machine code and implement the required replacement behavior in the assembly block.
+The current backend is Linux x86-64 and CoreCLR perf-map based. It does not provide ARM64, Windows, Mono, native-symbol discovery, relocation of control-flow instructions, or a general-purpose disassembler/assembler framework. Detour authors must know the target method's machine code and implement the required replacement behavior in the assembly block.

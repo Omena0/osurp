@@ -57,7 +57,7 @@ Fields:
 | Field | Description |
 |---|---|
 | id | Unique target ID within the patch. |
-| source | Currently perf-map. |
+| source | perf-map (default), or il for [IL patches](#il-targets). |
 | method | Substring matched against a perf-map method name. |
 | method_contains | Every listed fragment must occur in the name. |
 | method_regex | Regular expression matched against the complete method-name string. |
@@ -65,9 +65,45 @@ Fields:
 | selection | unique (default), first, or last candidate when multiple matches exist. |
 | requires | Target IDs in the same patch that must be discovered first. |
 | discovery_only | Discover the method but do not apply operations. |
+| variant | Variant ID, or array of IDs, for which the target is used. See [Variants](#variants). |
 | prejit | Reflection targets the startup hook must prepare before releasing startup. |
 
 The default selection is unique and fails on ambiguity rather than silently patching an arbitrary overload. first and last should only be used when the perf-map ordering is intentional.
+
+## Variants
+
+Variants state which versions of an assembly a patch supports:
+
+    [[variants]]
+    id = "december"
+    assembly = "Example.Assembly"
+    versions = ["2026.12*"]
+
+    [[variants]]
+    id = "november"
+    assembly = "Example.Assembly"
+    versions = ["2026.11*"]
+    mvids = ["1477d200-1095-4067-80d4-6b919d0ee22a"]
+
+versions matches the four-part assembly version, with * as a wildcard. mvids matches the module version ID, which identifies one exact build. If both are present, both must match.
+
+If a patch declares variants and the running assembly matches none of them, the whole patch is refused. Targets and operations with `variant = "december"` are used only for that variant; those without it are used for every supported version. OSURP writes the versions and MVIDs of all loaded assemblies to /tmp/osurp-profiler-PID.assemblies.
+
+Variants need the OSURP profiler, so `runtime-patcher` refuses such patches for processes that were not launched by OSURP.
+
+## IL targets
+
+An IL target changes a method's intermediate language before it is compiled. Prefer this when possible: it does not depend on registers, instruction encodings, or inlining.
+
+    [[targets]]
+    id = "feature-switch"
+    source = "il"
+    assembly = "Example.Assembly"
+    type = "Namespace.Outer+Nested"
+    method = "IsEnabled"
+    parameter_count = 0
+
+assembly, type, and method are required and exact. parameter_count selects an overload. IL targets accept only the il-* operations described in [Operations](operations.md), and apply only to processes launched by OSURP with the patch enabled.
 
 ## Pre-JIT declarations
 
@@ -122,6 +158,6 @@ Detour assembly uses GNU assembler Intel syntax. Typed placeholders are substitu
 | ${NAME:u64} | Unsigned 64-bit integer literal. |
 | ${NAME:hex} | Raw textual substitution. |
 
-OSURP assembles the supplied code into a trampoline and appends the branch back to the original method. It does not relocate or replay overwritten instructions; the patch author must provide the replacement behavior.
+OSURP assembles the supplied code into a trampoline and appends the branch back to the original method. Set replay = "before" or "after" to have the overwritten instructions copied into the trampoline; otherwise the assembly must provide their behavior.
 
 Do not save every register as a generic precaution. Determine register and flag liveness at the patch site and preserve only state that the injected sequence actually changes.

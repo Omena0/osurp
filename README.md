@@ -92,6 +92,18 @@ To override a patch parameter:
 py -m osurp --set argon-opacity.slider_ball_alpha=0.05
 ```
 
+To change values while the target runs, keep OSURP open and edit `osurp.toml`:
+
+```bash
+py -m osurp --live
+```
+
+To restore the original code:
+
+```bash
+py -m osurp --revert
+```
+
 See the [quick start](docs/src/quickstart.md) and [configuration reference](docs/src/configuration.md) for all options.
 
 ## Patch engine
@@ -103,6 +115,8 @@ Patch files are TOML documents in `patches/`. Each patch defines its own:
 - Optional startup pre-JIT reflection entries.
 - Target dependencies and discovery-only methods.
 - Signature-matched operations.
+- Supported assembly versions, with per-version targets and operations.
+- IL changes applied before a method is compiled.
 
 Supported operations include raw and typed writes, fills, byte replacement, NOPs, RIP-relative float/integer updates, read-only dumps, read/write watchpoints, and absolute or relative native detours. The optional `--watch-patches` flag automatically installs read, write, and execute watchpoints for modified ranges. Hardware coverage is limited to four debug-register slots per target thread; OSURP reports the exact per-access coverage instead of claiming to monitor ranges that do not fit. Signature-based operations verify their expected match counts. Multiple matches are handled explicitly; ambiguous target methods fail by default.
 
@@ -112,11 +126,11 @@ See [patch format](docs/src/patch-format.md) and [operations](docs/src/operation
 
 OSURP uses three layers:
 
-1. **Native CoreCLR profiler.** It enables the managed startup-hook provider in memory where the runtime configuration disables it. It does not patch application assemblies.
+1. **Native CoreCLR profiler.** It enables the managed startup-hook provider in memory where the runtime configuration disables it. It also applies IL changes declared by patch files, in memory only.
 2. **Managed startup hook.** It reads a pre-JIT plan generated from enabled patch files and prepares the declared methods through reflection. It contains no target-application class or method names.
 3. **Python patch engine.** It discovers JIT entries, stops target threads, verifies signatures, performs W^X memory updates, verifies writes, and restores protections.
 
-Detours use register-neutral jump stubs. The trampoline assembly is responsible for preserving the target method's required semantics and ABI; OSURP does not automatically relocate overwritten instructions or save every register.
+Detours use register-neutral jump stubs. The trampoline assembly is responsible for preserving the target method's required semantics and ABI; OSURP copies overwritten instructions when a patch asks for it, but refuses control flow and does not save every register.
 
 ## Safety and compatibility
 
@@ -125,7 +139,7 @@ Detours use register-neutral jump stubs. The trampoline assembly is responsible 
 - Detour assembly must match the exact JIT code and runtime version being patched.
 - OSURP stops all target threads while writing. It temporarily makes affected code pages writable and non-executable, verifies writes, and restores their prior permissions.
 - Patch files contain executable native assembly and are applied by a privileged worker. Only load patch files you trust.
-- Patches are process-local. Restart the target to restore original code and data.
+- Patches are process-local. Use `--revert` or restart the target to restore original code and data. IL changes need a restart.
 
 The [architecture guide](docs/src/architecture.md) describes the profiler, startup gate, ptrace backend, trampolines, and transaction model.
 

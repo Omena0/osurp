@@ -49,9 +49,25 @@ enabled turns the whole patch on or off. Other keys must match declared patch pa
 | --cwd PATH | Set the working directory for the launch command. |
 | --patch-dir PATH | Override the patch directory. |
 | --set PATCH.PARAM=VALUE | Override a patch parameter; repeat as needed. |
-| --validate | Validate config and enabled patches without launching or attaching. |\n| --debug | Watch every memory range modified by patch operations and log write events to osurp-debug.jsonl beside osurp.py. |
+| --validate | Validate config and enabled patches without launching or attaching. |
+| --watch-patches | Watch memory ranges modified by patches and log accesses to osurp-debug.jsonl in the repository. |
+| --live | Keep running after patching and apply changes to the config and patch files as they are saved. |
+| --dry-run | Match every patch against the process without modifying it. Launches the target if it is not running. |
+| --revert [PATCH[/TARGET]] | Restore original code for one patch, one target, or everything. |
+| --list-methods REGEX | List compiled methods whose perf-map name matches. |
+| --disasm TARGET | Disassemble a PATCH/TARGET, or the only method matching a regex. |
 | --timeout SECONDS | Override target-discovery timeout. |
 | --poll-interval SECONDS | Override perf-map scan interval. |
 | --startup-gate-timeout SECONDS | Override startup-gate grace period. |
 
 The --launch value is tokenized with shell-like quoting, but is not executed by a shell. The default config path is resolved from the OSURP repository. Relative patch-directory paths are resolved relative to the selected config file.
+
+## Changing values while the target runs
+
+Run `osurp --live`, then edit osurp.toml or a patch file. Changed targets are updated in place, disabled patches are reverted, and invalid files are reported while the previous patches stay active. Ctrl-C ends live mode and leaves the target running with its patches.
+
+Without live mode, running `osurp` again updates the running process to the current values. `--revert` restores the original code. Both rely on the record described in [Architecture](architecture.md).
+
+IL patches are the exception: they are applied when an assembly loads, so changing them requires a restart of the target.
+
+`--list-methods`, `--disasm`, and `--revert` need a running target. They and `--live` and `--dry-run` are also available in `runtime-patcher`, which takes the PID first: `runtime-patcher 1234 --revert`.

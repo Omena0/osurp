@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 public static class StartupHook
@@ -16,6 +17,28 @@ public static class StartupHook
         public string Kind { get; set; } = "method";
         [JsonPropertyName("parameter_types")]
         public string[]? ParameterTypes { get; set; }
+        public Variant[]? Variants { get; set; }
+    }
+
+    private sealed class Variant
+    {
+        public string Assembly { get; set; } = "";
+        public string[] Versions { get; set; } = Array.Empty<string>();
+        public string[] Mvids { get; set; } = Array.Empty<string>();
+
+        // An assembly which is not loaded yet cannot rule an entry out.
+        public bool Matches()
+        {
+            Assembly? assembly = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(candidate => candidate.GetName().Name == Assembly);
+            if (assembly is null)
+                return true;
+            string version = assembly.GetName().Version?.ToString() ?? "";
+            string mvid = assembly.ManifestModule.ModuleVersionId.ToString();
+            return (Versions.Length == 0 || Versions.Any(pattern => Regex.IsMatch(
+                        version, "^" + Regex.Escape(pattern).Replace("\\*", ".*") + "$"))) &&
+                   (Mvids.Length == 0 || Mvids.Contains(mvid));
+        }
     }
 
     private static readonly ConcurrentDictionary<RuntimeMethodHandle, byte> preparedMethods = new();
@@ -142,6 +165,12 @@ public static class StartupHook
     {
         try
         {
+            if (entry.Variants is { Length: > 0 } && !entry.Variants.Any(variant => variant.Matches()))
+            {
+                Log($"pre-JIT skipped for this version: {entry.Type}.{entry.Method}");
+                return true;
+            }
+
             Type? targetType = assembly.GetType(entry.Type, throwOnError: false, ignoreCase: false);
             if (targetType is null)
             {

@@ -1,7 +1,7 @@
 [patch]
 id = "argon-opacity"
 name = "Argon opacity controls"
-version = "1.10.0"
+version = "1.11.0"
 format = 1
 enabled = true
 author = "Omena0"
@@ -62,11 +62,11 @@ target = "circle-colour-callback"
 kind = "relative-detour"
 pattern = "C5 FA 10 5D 2C"
 overwrite = 5
+replay = "before"
 already_pattern = "E9 ?? ?? ?? ??"
-already_pattern_offset = 0x5b
+already_pattern_offset = 0x60
 asm = """
-# Replay Color4.A, multiply it, then jump over the embedded scalar.
-vmovss xmm3, DWORD PTR [rbp + 0x2c]
+# The replayed instruction loads Color4.A. Multiply it, then jump over the scalar.
 vmulss xmm3, xmm3, DWORD PTR [rip + .Lcircle_alpha]
 jmp .Lcircle_alpha_done
 .align 4
@@ -81,11 +81,11 @@ target = "slider-ball-colour-callback"
 kind = "relative-detour"
 pattern = "C5 FA 10 5D 2C"
 overwrite = 5
+replay = "before"
 already_pattern = "E9 ?? ?? ?? ??"
 already_pattern_offset = 0x27
 asm = """
-# Replay the incoming alpha load and scale only the ball colour's alpha.
-vmovss xmm3, DWORD PTR [rbp + 0x2c]
+# The replayed instruction loads the incoming alpha. Scale only that.
 vmulss xmm3, xmm3, DWORD PTR [rip + .Lslider_ball_alpha]
 jmp .Lslider_ball_alpha_done
 .align 4
@@ -98,18 +98,20 @@ jmp .Lslider_ball_alpha_done
 id = "slider-body-alpha-092"
 target = "slider-body-transformer"
 kind = "rip-float"
-pattern = "C5 FA 10 05 8D 01 00 00"
+pattern = "C5 FA 10 05 ?? ?? ?? ??"
 displacement_offset = 4
 instruction_size = 8
 value = "slider_body_alpha"
-expect = [0.92, 0.98]
+expect = [0.92]
+select = "expect"
 
 [[operations]]
 id = "slider-body-alpha-098"
 target = "slider-body-transformer"
 kind = "rip-float"
-pattern = "C5 FA 10 05 87 01 00 00"
+pattern = "C5 FA 10 05 ?? ?? ?? ??"
 displacement_offset = 4
 instruction_size = 8
 value = "slider_body_alpha"
-expect = [0.92, 0.98]
+expect = [0.98]
+select = "expect"

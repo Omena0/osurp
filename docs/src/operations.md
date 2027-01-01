@@ -14,6 +14,9 @@ An operation is a table in [[operations]]. Each operation belongs to one target 
 | detour | pattern, overwrite, asm | Install a 14-byte register-neutral absolute indirect jump to an assembled trampoline. |
 | relative-detour | pattern, overwrite, asm | Install a 5-byte near jump to a trampoline allocated within rel32 reach. |
 | dump | — | Write a snapshot of a method's native code to a temporary file. |
+| il-return | — | Replace an IL method with one that returns value, or nothing for void methods. |
+| il-constant | type, expect, value | Change a constant loaded by an IL method. |
+| il-replace | pattern, bytes | Replace complete IL instructions with the same number of bytes. |
 
 ## Matching
 
@@ -39,6 +42,9 @@ Fields:
 - width: rip-int width in bytes (1, 2, 4, or 8; default 4).
 - signed: signed integer encoding for rip-int.
 - expect: optional list of permitted existing values. A mismatch aborts unless the data already equals the requested value.
+- select: set to "expect" to ignore signature matches whose data is not in expect. matches then counts the remaining ones.
+
+Displacements change whenever the method does, so write them as wildcards and use select to tell matches apart.
 
 Example:
 
@@ -50,7 +56,8 @@ Example:
     displacement_offset = 4
     instruction_size = 8
     value = "scale"
-    expect = [1.0, 0.5]
+    expect = [1.0]
+    select = "expect"
 
 ## Raw writes and replacements
 
@@ -64,7 +71,31 @@ nop and detours require both ends of the overwritten span to be valid x86-64 ins
 
 The overwrite field is the number of bytes replaced in the target method. It must cover complete instructions, be at least 14 bytes for detour or 5 bytes for relative-detour, be fully covered by the signature, and fit within the method.
 
-The trampoline executes the supplied asm and then branches to the first byte after the overwritten span. The overwritten original instructions are **not** copied or relocated automatically. The assembly must reproduce their required effects or deliberately replace them.
+The trampoline executes the supplied asm and then branches to the first byte after the overwritten span. The replay field controls what happens to the overwritten instructions:
+
+| replay | Trampoline contents |
+|---|---|
+| "none" (default) | Only asm. It must reproduce the effects of the overwritten instructions or deliberately replace them. |
+| "before" | The overwritten instructions, then asm. |
+| "after" | asm, then the overwritten instructions. |
+
+Replay adjusts RIP-relative operands for the new address. Jumps, calls, and returns are refused; handle those in asm. RIP-relative data must be within 2 GB of the trampoline, which relative-detour normally guarantees and detour does not.
+
+    [[operations]]
+    id = "scale-alpha"
+    target = "target-method"
+    kind = "relative-detour"
+    pattern = "C5 FA 10 5D 2C"
+    overwrite = 5
+    replay = "before"
+    asm = """
+    vmulss xmm3, xmm3, DWORD PTR [rip + .Lscale]
+    jmp .Ldone
+    .align 4
+    .Lscale:
+    .long ${scale:f32bits}
+    .Ldone:
+    """
 
 The detour entry sequences do not clobber general-purpose registers:
 
@@ -73,9 +104,29 @@ The detour entry sequences do not clobber general-purpose registers:
 
 The injected assembly is responsible for register, flag, stack, and ABI correctness. Avoid broad register-save/restore sequences; preserve only the specific state that the patch needs to preserve.
 
+## IL operations
+
+il-return supports void, bool, char, integer, and floating-point methods. Omit value for void methods.
+
+il-constant finds the instruction a compiler emits for expect and loads value instead. type is f32, f64, or i32. Small integers have short encodings: the new instruction may be shorter than the original but not longer, so 1000 can become 5 but 5 cannot become 1000.
+
+il-replace matches whole instructions in the method's IL. Branch targets and exception handlers stay valid because the size never changes.
+
+    [[operations]]
+    id = "double-speed"
+    target = "feature-switch"
+    kind = "il-constant"
+    type = "f32"
+    expect = 1.5
+    value = "speed"
+
+value is a literal or a parameter name. All operations of an IL target are applied together or not at all.
+
 ## Transaction model
 
-Before committing a target's writes, OSURP checks signatures and expected data, builds operation writes and trampoline pages, rejects overlapping writes, stops all target threads, makes affected pages writable and non-executable, applies and verifies writes, restores original page protections, and resumes the process.
+Before committing a target's writes, OSURP stops all target threads, checks signatures and expected data, builds operation writes and trampoline pages, and rejects overlapping writes. It single-steps threads out of the code being replaced, and if one would still return into the middle of it, resumes the process and tries again later. It then makes affected pages writable and non-executable, applies and verifies writes, restores original page protections, and resumes the process.
+
+OSURP records the original bytes, so a later run can update or revert the target. Signatures are always matched against the original code.
 
 If an operation fails before code is published, OSURP rolls back written bytes and releases unused trampoline pages. If rollback cannot be completed, it retains potentially referenced trampolines rather than freeing memory that live code might still jump into.
 

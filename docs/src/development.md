@@ -6,7 +6,6 @@
 |---|---|
 | runtime_patcher/ | Reusable patch engine, generic CLI, Linux watcher, and privileged worker entry point. |
 | osurp/ | OSURP-specific configuration, launch workflow, and CLI. |
-| osurp_watch.py | Compatibility import for the watcher module. |
 | patches/*.patch | Declarative target-specific patch definitions. |
 | osurp.toml | Local launch/configuration example and patch parameter values. |
 | prejit/StartupHook.cs | Generic reflection-driven managed pre-JIT startup hook. |
@@ -14,6 +13,8 @@
 | prejit/native/build.sh | Native profiler build. |
 | prejit/native/tests/ | Native profiler probe and integration test. |
 | tests/test_engine.py | Generic engine unit and ptrace integration tests. |
+| tests/test_patching.py | Transactions, instruction replay, variants, and IL plans. |
+| tests/e2e/ | CoreCLR fixture and a runner that drives the real CLI against it. |
 | docs/src/ | fr-docs source pages. |
 | .github/workflows/ | CI and fr-docs Pages deployment. |
 
@@ -43,13 +44,21 @@ It does not read config files or discover patches from an implicit directory. Th
 
 CI runs generic engine tests covering strict patch-schema validation (including integer bounds, RIP-relative expectation encodings, and expected-byte guards), non-empty pre-JIT plan generation, launch-command resolution, executable mapping checks, x86-64 instruction-boundary validation, assembler relocation rejection, ptrace attach/detach cleanup, queued signal redelivery, remote syscalls, and W^X memory-protection transitions. The suite includes a live child-process integration test for ptrace and remote memory operations. CI also builds the managed startup hook and native profiler and runs the profiler bootstrap probe.
 
+To run the end-to-end tests, build the fixture first. Close any other OSURP-launched process, because OSURP manages one at a time. Without passwordless sudo, the runner uses an unprivileged user namespace:
+
+    dotnet build tests/e2e/Fixture.csproj -c Release
+    python tests/e2e/run_e2e.py
+
 ## Native patch authoring principles
+
+- Use an IL target if the change can be expressed as one.
+- Find methods with --list-methods, copy signatures from --disasm, and check the result with --dry-run.
 
 - Inspect the target JIT method and its live call site before selecting a patch offset.
 - Use signatures that uniquely identify the intended code.
 - Prefer the default unique target selection; opt into first/last only with a documented reason.
 - Keep overwritten spans aligned to full machine instructions.
-- Recreate the semantic effects of overwritten instructions in the detour assembly; OSURP does not relocate them.
+- Keep the effects of overwritten instructions: use replay, or recreate them in the detour assembly.
 - Use the fewest possible register and flag clobbers. Do not add generic save-all-register trampolines.
 - Validate ABI, stack alignment, vector-state requirements, and register liveness at the insertion point.
 - Validate a patch in a disposable target process before relying on it in normal use.

@@ -38,7 +38,7 @@ def main() -> int:
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--_worker":
         try:
-            return helper_main(sys.argv[1:])
+            return helper_main(json.loads(sys.argv[2]))
         except Exception as exc:
             print(f"[worker error] {exc}", file=sys.stderr)
             return 1
